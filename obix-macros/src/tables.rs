@@ -315,18 +315,6 @@ FROM {}persistent_outbox_events_sequence_seq",
             table_prefix
         );
 
-        // The xmin horizon has passed the marker once every transaction
-        // with an older xid has ended — at that point a sequence known to
-        // be allocated before the marker, and still absent from the table,
-        // is provably abandoned. (Deliberately NOT the snapshot-xmax
-        // variant: snapshot xmax is one past the highest *completed* xid,
-        // and a transaction active at marker time can hold an xid at or
-        // above it — that check can pass while the gap's writer still
-        // runs.)
-        let abandonment_proof_query =
-            r#"SELECT pg_snapshot_xmin(pg_current_snapshot()) > $1::text::xid8 AS "passed!""#
-                .to_string();
-
         // Cluster-wide dedup of backstop fills: losers of the try-lock skip
         // entirely (the winner's rows are committed by the time the lock
         // releases, so a later page read delivers them). The key is derived
@@ -1215,22 +1203,6 @@ FROM {}persistent_outbox_events_sequence_seq",
                             .fetch_one(&pool)
                             .await?;
                         Ok((row.marker, #crate_name::EventSequence::from(row.head as u64)))
-                    }
-                }
-
-                fn abandonment_proof_passed(
-                    pool: &#crate_name::prelude::sqlx::PgPool,
-                    marker: &str,
-                ) -> impl std::future::Future<Output = Result<bool, #crate_name::prelude::sqlx::Error>> + Send
-                {
-                    let pool = pool.clone();
-                    let marker = marker.to_string();
-
-                    async move {
-                        let row = sqlx::query!(#abandonment_proof_query, marker)
-                            .fetch_one(&pool)
-                            .await?;
-                        Ok(row.passed)
                     }
                 }
 
