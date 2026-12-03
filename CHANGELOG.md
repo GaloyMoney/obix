@@ -1,3 +1,11 @@
+# [obix release v0.21.2](https://github.com/GaloyMoney/obix/releases/tag/0.21.2)
+
+
+
+### Bug Fixes
+
+- Move abandonment_proof_passed default impl onto MailboxTables (#206)
+
 # [obix release v0.21.1](https://github.com/GaloyMoney/obix/releases/tag/0.21.1)
 
 
