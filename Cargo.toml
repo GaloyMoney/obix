@@ -60,11 +60,11 @@ obix-macros = { path = "obix-macros", version = "0.21.3-dev" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
-es-entity = "0.24.0"
+es-entity = "0.24.3"
 anyhow = "1.0"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "chrono", "json" ] }
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "runtime-tokio", "postgres", "uuid", "chrono", "json" ] }
 chrono = { version = "0.4", features = ["clock", "serde"], default-features = false }
 tracing = { version = "0.1" }
 futures = "0.3"
@@ -74,6 +74,6 @@ tracing-opentelemetry = "0.34"
 tracing-subscriber = "0.3"
 uuid = "1"
 imbl = { version = "7.0", features = ["serde"] }
-job = { version = "0.21.0", features = ["es-entity"] }
+job = { version = "0.21.3", features = ["es-entity"] }
 async-trait = "0.1"
 bon = "3"
