@@ -1,3 +1,11 @@
+# [obix release v0.21.3](https://github.com/GaloyMoney/obix/releases/tag/0.21.3)
+
+
+
+### Miscellaneous Tasks
+
+- Drop sqlx tls-rustls-ring and bump es-entity and job (#208)
+
 # [obix release v0.21.2](https://github.com/GaloyMoney/obix/releases/tag/0.21.2)
 
 
