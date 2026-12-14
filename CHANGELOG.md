@@ -1,3 +1,11 @@
+# [obix release v0.22.0](https://github.com/GaloyMoney/obix/releases/tag/0.22.0)
+
+
+
+### Features
+
+- [**breaking**] Add prefix-aware migrator and delegate job migrations (#205)
+
 # [obix release v0.21.3](https://github.com/GaloyMoney/obix/releases/tag/0.21.3)
 
 
