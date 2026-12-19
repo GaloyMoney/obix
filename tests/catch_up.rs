@@ -996,7 +996,6 @@ where
 /// database catch-up and without waiting out a cache-fill page timeout.
 #[tokio::test]
 #[file_serial]
-#[ignore = "red on main only on the memory_feed rows sum (12,000 of 32,000); delivery itself takes ~0.6s there"]
 async fn interleaved_concurrent_commits_drain_from_memory_without_stalls() -> anyhow::Result<()> {
     use es_entity::hooks::{BoxFuture, HookOperation};
     use obix::out::{PersistentOutboxEvent, PostPersistHook};
@@ -1112,7 +1111,6 @@ async fn interleaved_concurrent_commits_drain_from_memory_without_stalls() -> an
 /// waiting out the gap-fill grace.
 #[tokio::test]
 #[file_serial]
-#[ignore = "red on main: there is no forward window, so no `window_shed` span can fire"]
 async fn backlog_beyond_the_window_is_shed_and_read_back_in_order() -> anyhow::Result<()> {
     const COMMITS: u64 = 20;
     const PER_COMMIT: u64 = 100;
@@ -1133,6 +1131,7 @@ async fn backlog_beyond_the_window_is_shed_and_read_back_in_order() -> anyhow::R
         MailboxConfig::builder()
             .event_buffer_size(200)
             .backfill_page_size(100)
+            .forward_window(500)
             .gap_fill_grace(std::time::Duration::from_secs(10))
             .build(),
     )
@@ -1194,7 +1193,6 @@ async fn backlog_beyond_the_window_is_shed_and_read_back_in_order() -> anyhow::R
 /// notified range cannot be pushed through a lossy channel.
 #[tokio::test]
 #[file_serial]
-#[ignore = "red on main: the notified range overflows the lossy cache-fill broadcast"]
 async fn remote_commit_wider_than_the_buffer_is_delivered() -> anyhow::Result<()> {
     const TOTAL: u64 = 600;
 
@@ -1280,6 +1278,495 @@ async fn a_replaying_listener_does_not_starve_the_cursor() -> anyhow::Result<()>
     slow.abort();
     eprintln!("a_replaying_listener_does_not_starve_the_cursor: worst latency {worst:?}");
     result?;
+
+    Ok(())
+}
+
+/// T1's interleaved burst with small commits running throughout: the tip
+/// listener must never fall more than two seconds behind any commit.
+#[tokio::test]
+#[file_serial]
+async fn sustained_small_commits_across_an_interleaved_burst_keep_up() -> anyhow::Result<()> {
+    use es_entity::hooks::{BoxFuture, HookOperation};
+    use obix::out::{PersistentOutboxEvent, PostPersistHook};
+    use std::sync::Mutex;
+
+    const COMMITTERS: u64 = 16;
+    const PER_COMMIT: u64 = 2_000;
+    const BURST: u64 = COMMITTERS * PER_COMMIT;
+    const SMALL_BASE: u64 = 1_000_000;
+    const MAX_LAG: std::time::Duration = std::time::Duration::from_secs(2);
+
+    struct SleepPerChunk;
+
+    impl PostPersistHook<TestEvent> for SleepPerChunk {
+        fn on_persisted<'a>(
+            &'a self,
+            _op: &'a mut HookOperation<'_>,
+            events: &'a [PersistentOutboxEvent<TestEvent>],
+        ) -> BoxFuture<'a, Result<(), sqlx::Error>> {
+            Box::pin(async move {
+                // Only the burst's chunks; the 5-event commits stay fast.
+                if events.len() > 5 {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let pool = helpers::init_pool_sized(64).await?;
+    let outbox = init_outbox::<TestEvent>(
+        &pool,
+        MailboxConfig::builder()
+            .event_buffer_size(2_000)
+            .backfill_page_size(1_000)
+            .persist_events_batch_size(100)
+            .build(),
+    )
+    .await?;
+    outbox.add_post_persist_hook(SleepPerChunk);
+
+    // payload -> arrival time, for every delivered event.
+    let arrivals: Arc<Mutex<std::collections::HashMap<u64, tokio::time::Instant>>> = Arc::default();
+    let mut listener = outbox.listen_persisted(None);
+    let recorder = {
+        let arrivals = arrivals.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(event)) = listener.next().await {
+                if let Some(TestEvent::Ping(n)) = event.payload {
+                    arrivals
+                        .lock()
+                        .expect("lock")
+                        .insert(n, tokio::time::Instant::now());
+                }
+            }
+        })
+    };
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let small = {
+        let outbox = outbox.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            // (committed at, last payload of that commit)
+            let mut commits = Vec::new();
+            let mut n = SMALL_BASE;
+            while !stop.load(Ordering::SeqCst) {
+                let mut op = outbox.begin_op().await.expect("begin op");
+                outbox
+                    .publish_all_persisted(&mut op, (n..n + 5).map(TestEvent::Ping))
+                    .await
+                    .expect("publish");
+                op.commit().await.expect("commit");
+                commits.push((tokio::time::Instant::now(), n + 4));
+                n += 5;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            commits
+        })
+    };
+
+    let mut committers = Vec::new();
+    for committer in 0..COMMITTERS {
+        let outbox = outbox.clone();
+        committers.push(tokio::spawn(async move {
+            let mut op = outbox.begin_op().await.expect("begin op");
+            outbox
+                .publish_all_persisted(
+                    &mut op,
+                    (0..PER_COMMIT).map(|n| TestEvent::Ping(committer * PER_COMMIT + n)),
+                )
+                .await
+                .expect("publish");
+            op.commit().await.expect("commit");
+        }));
+    }
+    for committer in committers {
+        committer.await?;
+    }
+    stop.store(true, Ordering::SeqCst);
+    let commits = small.await?;
+
+    // Everything committed must arrive; poll rather than sleep a fixed time.
+    let expected = BURST as usize + commits.len() * 5;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while arrivals.lock().expect("lock").len() < expected {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "only {} of {expected} events arrived within 20s",
+            arrivals.lock().expect("lock").len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    recorder.abort();
+
+    let arrivals = arrivals.lock().expect("lock");
+    let mut worst = std::time::Duration::ZERO;
+    for (committed_at, last_payload) in &commits {
+        let arrived_at = arrivals[last_payload];
+        worst = worst.max(arrived_at.saturating_duration_since(*committed_at));
+    }
+    eprintln!(
+        "sustained_small_commits_across_an_interleaved_burst_keep_up: {} small commits, \
+         worst delivery lag {worst:?}",
+        commits.len()
+    );
+    assert!(
+        worst < MAX_LAG,
+        "a small commit reached the tip listener {worst:?} after it committed"
+    );
+
+    Ok(())
+}
+
+/// The same setup as `bulk_commit_larger_than_buffer_drains_at_page_speed`,
+/// but with the default window: the commit is larger than the window, so its
+/// first rows come from memory and the tail is re-read from the database at
+/// page speed.
+#[tokio::test]
+#[file_serial]
+async fn a_commit_larger_than_the_window_is_delivered_at_page_speed() -> anyhow::Result<()> {
+    const TOTAL: u64 = 200_000;
+
+    let (_tracing_guard, spans) = SpanCounter::install_many(&[
+        ("obix.persistent_cache.catch_up", None),
+        ("obix.persistent_cache.memory_feed", Some("rows")),
+    ]);
+    let catch_up_spans = spans[0].clone();
+    let memory_feed_spans = spans[1].clone();
+
+    let pool = init_pool().await?;
+    let outbox = init_outbox::<TestEvent>(
+        &pool,
+        MailboxConfig::builder()
+            .event_buffer_size(1_000)
+            .event_cache_size(1_000)
+            .backfill_page_size(1_000)
+            .build(),
+    )
+    .await?;
+
+    let mut listener = outbox.listen_persisted(None);
+
+    let mut op = outbox.begin_op().await?;
+    outbox
+        .publish_all_persisted(&mut op, (0..TOTAL).map(TestEvent::Ping))
+        .await?;
+    op.commit().await?;
+
+    let start = std::time::Instant::now();
+    let received = take_n(&mut listener, TOTAL, std::time::Duration::from_secs(60)).await?;
+    eprintln!(
+        "a_commit_larger_than_the_window_is_delivered_at_page_speed: {TOTAL} events in {:?}",
+        start.elapsed()
+    );
+    for (i, event) in received.iter().enumerate() {
+        assert_eq!(event.payload, Some(TestEvent::Ping(i as u64)));
+        assert_eq!(u64::from(event.sequence), (i + 1) as u64);
+    }
+
+    assert!(
+        memory_feed_spans.field_sum() > 0,
+        "the first rows of the commit are inside the window"
+    );
+    assert!(
+        catch_up_spans.count() >= 1,
+        "the tail beyond the window is read back from the database"
+    );
+
+    Ok(())
+}
+
+/// A replaying listener must not stop a rolled-back sequence from being
+/// filled: the placeholder reaches the tip listener within grace plus a few
+/// seconds.
+#[tokio::test]
+#[file_serial]
+async fn a_rollback_is_filled_while_a_listener_replays() -> anyhow::Result<()> {
+    const SEED: u64 = 20_000;
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+    let pool = init_pool().await?;
+    let outbox = init_outbox::<TestEvent>(
+        &pool,
+        MailboxConfig::builder().gap_fill_grace(GRACE).build(),
+    )
+    .await?;
+
+    let mut op = outbox.begin_op().await?;
+    outbox
+        .publish_all_persisted(&mut op, (0..SEED).map(TestEvent::Ping))
+        .await?;
+    op.commit().await?;
+
+    let mut tip = outbox.listen_persisted(None);
+    let mut op = outbox.begin_op().await?;
+    outbox
+        .publish_persisted_in_op(&mut op, TestEvent::Ping(SEED))
+        .await?;
+    op.commit().await?;
+    take_n(&mut tip, 1, std::time::Duration::from_secs(30)).await?;
+
+    let slow = {
+        let outbox = outbox.clone();
+        tokio::spawn(async move {
+            let mut replay = outbox.listen_persisted(Some(EventSequence::BEGIN));
+            while replay.next().await.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+    };
+
+    // A transaction allocates a sequence and rolls back: a permanent hole.
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO persistent_outbox_events (payload) VALUES ($1::jsonb)")
+        .bind(r#"{"Ping": 0}"#)
+        .execute(&mut *tx)
+        .await?;
+    tx.rollback().await?;
+
+    // One event commits above the hole.
+    let mut op = outbox.begin_op().await?;
+    outbox
+        .publish_persisted_in_op(&mut op, TestEvent::Ping(SEED + 1))
+        .await?;
+    op.commit().await?;
+    let committed = tokio::time::Instant::now();
+
+    let received = take_n(&mut tip, 2, GRACE + std::time::Duration::from_secs(3)).await;
+    slow.abort();
+    let received = received?;
+    eprintln!(
+        "a_rollback_is_filled_while_a_listener_replays: placeholder and event after {:?}",
+        committed.elapsed()
+    );
+
+    assert!(
+        received[0].payload.is_none(),
+        "the rolled-back sequence is delivered as a placeholder"
+    );
+    assert_eq!(received[1].payload, Some(TestEvent::Ping(SEED + 1)));
+
+    Ok(())
+}
+
+/// With the memory path disabled every row is read back from the database,
+/// and still arrives in order.
+#[tokio::test]
+#[file_serial]
+async fn forward_window_zero_delivers_from_the_database() -> anyhow::Result<()> {
+    const COMMITS: u64 = 20;
+    const PER_COMMIT: u64 = 100;
+    const TOTAL: u64 = COMMITS * PER_COMMIT;
+
+    let (_tracing_guard, spans) =
+        SpanCounter::install_many(&[("obix.persistent_cache.memory_feed", Some("rows"))]);
+    let memory_feed_spans = spans[0].clone();
+
+    let pool = init_pool().await?;
+    let outbox = init_outbox::<TestEvent>(
+        &pool,
+        MailboxConfig::builder()
+            .event_buffer_size(200)
+            .backfill_page_size(100)
+            .forward_window(0)
+            .build(),
+    )
+    .await?;
+
+    let mut listener = outbox.listen_persisted(None);
+
+    for commit in 0..COMMITS {
+        let mut op = outbox.begin_op().await?;
+        outbox
+            .publish_all_persisted(
+                &mut op,
+                (0..PER_COMMIT).map(|n| TestEvent::Ping(commit * PER_COMMIT + n)),
+            )
+            .await?;
+        op.commit().await?;
+    }
+
+    let received = take_n(&mut listener, TOTAL, std::time::Duration::from_secs(30)).await?;
+    for (i, event) in received.iter().enumerate() {
+        assert_eq!(event.payload, Some(TestEvent::Ping(i as u64)));
+    }
+    assert_eq!(
+        memory_feed_spans.field_sum(),
+        0,
+        "a zero window feeds nothing from memory"
+    );
+
+    Ok(())
+}
+
+/// A remote commit notified while the cursor is far below it must not wait out
+/// the gap-fill grace: it is committed, not a hole.
+#[tokio::test]
+#[file_serial]
+async fn a_remote_commit_notified_while_far_behind_does_not_wait_out_the_grace()
+-> anyhow::Result<()> {
+    use es_entity::hooks::{BoxFuture, HookOperation};
+    use obix::out::{PersistentOutboxEvent, PostPersistHook};
+
+    const B_TOTAL: u64 = 300;
+    const A_TOTAL: u64 = 30;
+    const HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Holds B's big commit open, its sequences allocated but not committed.
+    struct HoldOpen;
+
+    impl PostPersistHook<TestEvent> for HoldOpen {
+        fn on_persisted<'a>(
+            &'a self,
+            _op: &'a mut HookOperation<'_>,
+            events: &'a [PersistentOutboxEvent<TestEvent>],
+        ) -> BoxFuture<'a, Result<(), sqlx::Error>> {
+            Box::pin(async move {
+                if events.len() >= B_TOTAL as usize {
+                    tokio::time::sleep(HOLD).await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let (_tracing_guard, catch_up_spans) = SpanCounter::install("obix.persistent_cache.catch_up");
+
+    let pool = init_pool().await?;
+    let config = MailboxConfig::builder()
+        .gap_fill_grace(std::time::Duration::from_secs(10))
+        .backfill_page_size(100)
+        .build();
+    let outbox_a = init_outbox::<TestEvent>(&pool, config.clone()).await?;
+    let outbox_b = Outbox::<TestEvent, helpers::TestTables>::init(&pool, config).await?;
+    outbox_b.add_post_persist_hook(HoldOpen);
+
+    let mut listener_b = outbox_b.listen_persisted(None);
+
+    let b_commit = {
+        let outbox_b = outbox_b.clone();
+        tokio::spawn(async move {
+            let mut op = outbox_b.begin_op().await.expect("begin op");
+            outbox_b
+                .publish_all_persisted(&mut op, (0..B_TOTAL).map(TestEvent::Ping))
+                .await
+                .expect("publish");
+            op.commit().await.expect("commit");
+            tokio::time::Instant::now()
+        })
+    };
+
+    // A's rows land above B's still-uncommitted range.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut op = outbox_a.begin_op().await?;
+    outbox_a
+        .publish_all_persisted(&mut op, (B_TOTAL..B_TOTAL + A_TOTAL).map(TestEvent::Ping))
+        .await?;
+    op.commit().await?;
+
+    // While B is still held its cursor sits at 0, 330 below the head: that
+    // distance alone already costs a probe. Count them here, so the assertion
+    // below sees only what happens once B's rows are delivered.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let probes_while_held = catch_up_spans.count();
+
+    let b_committed_at = b_commit.await?;
+    let received = take_n(
+        &mut listener_b,
+        B_TOTAL + A_TOTAL,
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    eprintln!(
+        "a_remote_commit_notified_while_far_behind_does_not_wait_out_the_grace: {:?} after B committed",
+        b_committed_at.elapsed()
+    );
+    let received = received?;
+
+    for (i, event) in received.iter().enumerate() {
+        assert_eq!(u64::from(event.sequence), (i + 1) as u64);
+    }
+    assert!(
+        b_committed_at.elapsed() < std::time::Duration::from_secs(5) + HOLD,
+        "delivery must not wait out the 10s grace"
+    );
+    // The listener's own backfill can deliver committed rows regardless, so
+    // timing alone does not isolate the rule. A's 30 rows are 30 above B's
+    // cursor, under the 50-row catch-up threshold: only "committed, not in
+    // memory" makes the cache loop read them with a probe instead of reporting
+    // a stall and waiting out the grace.
+    assert!(
+        catch_up_spans.count() > probes_while_held,
+        "the notified rows must be read back by a database probe once B's cursor arrives"
+    );
+
+    Ok(())
+}
+
+/// A shed tail narrower than the catch-up threshold is still read back by one
+/// database probe: "committed and not in memory" is a rule of its own, not a
+/// side effect of distance. (Delivery to the listener alone cannot show this:
+/// a listener's own backfill reads committed rows regardless.)
+#[tokio::test]
+#[file_serial]
+async fn a_shed_tail_below_the_catch_up_threshold_is_read_back_by_a_probe() -> anyhow::Result<()> {
+    const WINDOW: usize = 500;
+    // Rows 2..=591 behind a held sequence 1: 91 of them above the window, and
+    // 91 is under the 100-row threshold.
+    const TOTAL: u64 = 591;
+
+    let (_tracing_guard, spans) = SpanCounter::install_many(&[
+        ("obix.persistent_cache.window_shed", None),
+        ("obix.persistent_cache.catch_up", None),
+    ]);
+    let shed_spans = spans[0].clone();
+    let catch_up_spans = spans[1].clone();
+
+    let pool = init_pool().await?;
+    let outbox = init_outbox::<TestEvent>(
+        &pool,
+        MailboxConfig::builder()
+            .event_buffer_size(200)
+            .backfill_page_size(100)
+            .forward_window(WINDOW)
+            .gap_fill_grace(std::time::Duration::from_secs(10))
+            .build(),
+    )
+    .await?;
+
+    let mut listener = outbox.listen_persisted(None);
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO persistent_outbox_events (payload) VALUES ($1::jsonb)")
+        .bind(r#"{"Ping": 0}"#)
+        .execute(&mut *tx)
+        .await?;
+
+    let mut op = outbox.begin_op().await?;
+    outbox
+        .publish_all_persisted(&mut op, (1..TOTAL).map(TestEvent::Ping))
+        .await?;
+    op.commit().await?;
+
+    tx.commit().await?;
+    sqlx::query(
+        "SELECT pg_notify('persistent_outbox_events', '{\"min_sequence\": 1, \"max_sequence\": 1}')",
+    )
+    .execute(&pool)
+    .await?;
+
+    let received = take_n(&mut listener, TOTAL, std::time::Duration::from_secs(15)).await?;
+    for (i, event) in received.iter().enumerate() {
+        assert_eq!(u64::from(event.sequence), (i + 1) as u64);
+    }
+
+    assert!(shed_spans.count() >= 1, "91 rows lie above the window");
+    assert!(
+        catch_up_spans.count() >= 1,
+        "the shed tail is committed and absent from memory: one probe reads it"
+    );
 
     Ok(())
 }
