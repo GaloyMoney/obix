@@ -110,6 +110,20 @@ pub const DEFAULT_COMMIT_CHECKPOINT_EVERY: usize = 1_000;
 pub const DEFAULT_COMMIT_CHECKPOINT_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(5);
 
+/// Default ceiling on uncommitted-to-cache rows the in-memory feeder may hold
+/// ahead of the broadcast cursor.
+///
+/// The feeder keeps local commits in memory so they drain at page speed without
+/// a database round-trip, while `PersistentOutboxEventCache` trims its own
+/// `OrdMap` to `event_cache_size`. Without a separate ceiling on the feeder, a
+/// stalled or lagging broadcast cursor lets live commits accumulate in memory
+/// indefinitely until the process OOMs. Once the ceiling is reached, excess
+/// higher-sequence batches are shed from memory (the rows are already durable
+/// in Postgres) and drained via database catch-up once the cursor catches up.
+/// A single lone commit arriving into an empty feeder is still kept whole so
+/// one large local transaction drains from memory without re-reading.
+pub const DEFAULT_FEEDER_MAX_PENDING_EVENTS: usize = 65_536;
+
 /// Pages of look-ahead the backfill reader keeps in flight. One is the
 /// historical behaviour (the reader blocks on `send` before the next read,
 /// so the DB is idle while the consumer drains); two leaves the next page's
@@ -164,6 +178,11 @@ pub struct MailboxConfig {
     /// 15.21s to 13.95s (min of 8), 4 pages to 13.70s.
     #[builder(default = DEFAULT_BACKFILL_READ_AHEAD)]
     pub backfill_read_ahead: usize,
+    /// Ceiling on pending rows the in-memory feeder may buffer ahead of the
+    /// broadcast cursor; see [`DEFAULT_FEEDER_MAX_PENDING_EVENTS`]. `0` is
+    /// treated as `1`.
+    #[builder(default = DEFAULT_FEEDER_MAX_PENDING_EVENTS)]
+    pub feeder_max_pending_events: usize,
     /// Grace period before the first proactive gap-fill attempt for a
     /// stalled broadcast sequence; see [`DEFAULT_GAP_FILL_GRACE`]. Retries
     /// after a fill attempt are unaffected (fixed 1s interval).
@@ -213,6 +232,15 @@ pub struct MailboxConfig {
     /// never writes the column. This is not the es-entity `EventContext`:
     /// the application chooses what the closure returns.
     pub event_context_source: Option<EventContextSource>,
+}
+
+impl MailboxConfig {
+    /// Maximum rows a single write into the `cache_fill` broadcast channel may
+    /// carry without lagging the cache loop's receiver.
+    pub(crate) fn cache_fill_page_size(&self) -> usize {
+        self.backfill_page_size
+            .clamp(1, (self.event_buffer_size / 2).max(1))
+    }
 }
 
 #[cfg(test)]

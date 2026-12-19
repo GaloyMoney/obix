@@ -408,6 +408,7 @@ where
         cache_fill_sender: broadcast::Sender<InsertTransport<P>>,
         highest: EventSequence,
         page_size: usize,
+        cache_fill_page_size: usize,
         init_head: u64,
         gap_fill_tx: mpsc::UnboundedSender<GapFillRequest>,
     ) {
@@ -482,7 +483,9 @@ where
                 if delivery.sequence() != current_sequence.next() {
                     break;
                 }
-                let _ = cache_fill_sender.send(delivery.clone());
+                if cache_fill_sender.len() < cache_fill_page_size {
+                    let _ = cache_fill_sender.send(delivery.clone());
+                }
                 if sender.send(delivery).await.is_err() {
                     return;
                 }
@@ -622,6 +625,7 @@ where
 
         let cache_size = config.event_cache_size;
         let backfill_page_size = config.backfill_page_size.max(1);
+        let cache_fill_page_size = config.cache_fill_page_size();
         let high_water = cache_size * (100 + config.event_cache_trim_percent as usize) / 100;
         let low_water = cache_size * (100 - config.event_cache_trim_percent as usize) / 100;
         let idle_resync_interval = config.idle_resync_interval;
@@ -659,6 +663,7 @@ where
                                     cache_fill_sender.clone(),
                                     highest,
                                     backfill_page_size,
+                                    cache_fill_page_size,
                                     init_head,
                                     gap_fill_tx.clone(),
                                 ));
@@ -850,7 +855,7 @@ where
                                         {
                                             let width = u64::from(clamped_up_to)
                                                 - u64::from(after);
-                                            if width <= backfill_page_size as u64 {
+                                            if width <= cache_fill_page_size as u64 {
                                                 tokio::spawn(Self::fetch_notified_range(
                                                     pool.clone(),
                                                     after,
@@ -902,7 +907,7 @@ where
                     memory_next,
                 };
 
-                match StallAction::determine(&lag, &stall, backfill_page_size as u64) {
+                match StallAction::determine(&lag, &stall, cache_fill_page_size as u64) {
                     StallAction::Nothing => {}
                     StallAction::ClearStall => {
                         stall.cleared();

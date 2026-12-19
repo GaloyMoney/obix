@@ -963,3 +963,106 @@ async fn remote_gap_below_a_parked_batch_is_read_bounded_then_memory_resumes() -
 
     Ok(())
 }
+
+/// Bounded feeder memory: when the broadcast cursor stalls behind an in-flight
+/// gap while sustained local commits arrive beyond `feeder_max_pending_events`,
+/// excess higher-sequence batches are shed from memory instead of growing RAM
+/// without bound. Once the gap clears, the retained prefix drains from memory
+/// and database catch-up delivers every shed batch in order with no event loss.
+#[tokio::test]
+#[file_serial]
+async fn stalled_cursor_sheds_excess_local_commits_then_catches_up_from_db() -> anyhow::Result<()> {
+    const COMMITS: u64 = 20;
+    const PER_COMMIT: u64 = 100;
+    const TOTAL_LOCAL: u64 = COMMITS * PER_COMMIT;
+
+    let (_tracing_guard, spans) = SpanCounter::install_many(&[
+        ("obix.persistent_cache.memory_feed_dropped", None),
+        ("obix.persistent_cache.memory_feed", None),
+        ("obix.persistent_cache.catch_up", None),
+    ]);
+    let dropped_spans = spans[0].clone();
+    let memory_feed_spans = spans[1].clone();
+    let catch_up_spans = spans[2].clone();
+
+    let pool = init_pool().await?;
+    let outbox = init_outbox::<TestEvent>(
+        &pool,
+        MailboxConfig::builder()
+            .event_buffer_size(200)
+            .event_cache_size(200)
+            .backfill_page_size(100)
+            .feeder_max_pending_events(500)
+            .gap_fill_grace(std::time::Duration::from_secs(10))
+            .build(),
+    )
+    .await?;
+
+    let mut listener = outbox.listen_persisted(None);
+
+    // Hold sequence 1 open in an uncommitted raw transaction so the broadcast
+    // cursor stalls at 0 while local commits pile up above it.
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO persistent_outbox_events (payload) VALUES ($1::jsonb)")
+        .bind(r#"{"Ping": 0}"#)
+        .execute(&mut *tx)
+        .await?;
+
+    for commit in 0..COMMITS {
+        let mut op = outbox.begin_op().await?;
+        outbox
+            .publish_all_persisted(
+                &mut op,
+                (0..PER_COMMIT).map(|n| TestEvent::Ping(1 + commit * PER_COMMIT + n)),
+            )
+            .await?;
+        op.commit().await?;
+    }
+
+    assert!(
+        dropped_spans.count() >= 1,
+        "commits beyond feeder_max_pending_events must be shed from memory"
+    );
+
+    // Release sequence 1; notify so the cache resolves it promptly without
+    // waiting out the 10s gap-fill grace period.
+    tx.commit().await?;
+    sqlx::query(
+        "SELECT pg_notify('persistent_outbox_events', '{\"min_sequence\": 1, \"max_sequence\": 1}')",
+    )
+    .execute(&pool)
+    .await?;
+
+    let expected_total = 1 + TOTAL_LOCAL;
+    let received = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let mut events = Vec::with_capacity(expected_total as usize);
+        for _ in 0..expected_total {
+            let event = listener
+                .next()
+                .await
+                .expect("stream closed early")
+                .expect("undecodable event");
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("did not deliver all {expected_total} events within 15s"))?;
+
+    assert_eq!(received.len(), expected_total as usize);
+    for (i, event) in received.iter().enumerate() {
+        assert_eq!(u64::from(event.sequence), (i + 1) as u64);
+        assert_eq!(event.payload, Some(TestEvent::Ping(i as u64)));
+    }
+
+    assert!(
+        memory_feed_spans.count() >= 1,
+        "retained prefix below the memory budget must still drain from memory"
+    );
+    assert!(
+        catch_up_spans.count() >= 1,
+        "shed batches above the memory budget must be recovered by database catch-up"
+    );
+
+    Ok(())
+}
