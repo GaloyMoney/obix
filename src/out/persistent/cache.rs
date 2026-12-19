@@ -15,6 +15,7 @@ use std::sync::{
 };
 
 use super::feeder::{self, CacheFeeder, CatchUpOutcome, FeederHandle, FeederReport};
+use super::window::ForwardWindow;
 use crate::{
     config::*,
     handle::{OwnedTaskHandle, spawn_supervised},
@@ -57,8 +58,12 @@ struct CursorLag {
     behind: bool,
     /// Distance to whatever memory cannot supply, per [`distance_to_unfed`].
     distance: u64,
-    /// The feeder's front, per [`FeederHandle::memory_next`].
+    /// The lowest row the forward window holds above the cursor.
     memory_next: Option<EventSequence>,
+    /// Some row above the cursor is known to be committed and is not in
+    /// memory: the window shed it. Such rows must not wait out the gap-fill
+    /// grace — one database probe settles it.
+    committed_ahead: bool,
 }
 
 /// Distance from `cursor` to whatever memory cannot supply: just below the
@@ -159,7 +164,9 @@ impl StallAction {
         if lag.memory_next == Some(lag.cursor.next()) || stall.catch_up_active {
             return Self::Nothing;
         }
-        if stall.exhausted_at != Some(lag.cursor) && lag.distance >= threshold {
+        if stall.exhausted_at != Some(lag.cursor)
+            && (lag.distance >= threshold || lag.committed_ahead)
+        {
             return Self::RequestCatchUp;
         }
         if stall.reported != Some(lag.cursor) {
@@ -234,9 +241,15 @@ where
             Tables::highest_known_persistent_sequence(pool).await?,
         ));
 
+        let window = ForwardWindow::new(
+            config.forward_window,
+            EventSequence::from(highest_known_sequence.load(Ordering::Relaxed)),
+        );
+
         let (feeder, feeder_handle, feeder_task) = feeder::spawn::<P, Tables>(
             pool.clone(),
             cache_fill_send.clone(),
+            window.clone(),
             highest_known_sequence.clone(),
             config,
         );
@@ -246,6 +259,7 @@ where
             config,
             persistent_event_sender.clone(),
             highest_known_sequence.clone(),
+            window,
             backfill_recv,
             cache_fill_recv,
             cache_fill_send.clone(),
@@ -608,6 +622,7 @@ where
         config: &MailboxConfig,
         persistent_event_sender: broadcast::Sender<InsertTransport<P>>,
         highest_known_sequence: Arc<AtomicU64>,
+        window: ForwardWindow<P>,
         mut backfill_request: mpsc::UnboundedReceiver<(
             EventSequence,
             mpsc::Sender<InsertTransport<P>>,
@@ -622,6 +637,7 @@ where
 
         let cache_size = config.event_cache_size;
         let backfill_page_size = config.backfill_page_size.max(1);
+        let page = config.feed_page_size();
         let high_water = cache_size * (100 + config.event_cache_trim_percent as usize) / 100;
         let low_water = cache_size * (100 - config.event_cache_trim_percent as usize) / 100;
         let idle_resync_interval = config.idle_resync_interval;
@@ -638,6 +654,10 @@ where
             // loop started.
             let init_head = u64::from(initial_sequence);
             let mut last_progress_at = tokio::time::Instant::now();
+            // Rows the window shed that no `window_shed` span has reported
+            // yet, and when one last did: at most one report per second.
+            let mut shed_unreported: u64 = 0;
+            let mut last_shed_report: Option<tokio::time::Instant> = None;
 
             loop {
                 tokio::select! {
@@ -681,13 +701,17 @@ where
                                     let _ = gap_fill_tx.send(GapFillRequest::StallCleared);
                                 }
                             }
-                            FeederReport::FrontMoved => {}
                             FeederReport::Gone => {
                                 record_feeder_gone();
                                 break;
                             }
                         }
                     }
+
+                    // Only wakes the loop: the window is drained below, at the
+                    // bottom, because this select is `biased` and a
+                    // permanently ready arm would starve the arms after it.
+                    _ = window.woken() => {}
 
                     result = cache_fill_receiver.recv() => {
                         match result {
@@ -891,18 +915,64 @@ where
                 // All fill policy (grace, abandonment proof, batching,
                 // cluster dedup) stays in the GapFiller; this loop only
                 // observes its own cursor and who owns progress toward it.
+                // Local commits: the contiguous run from `cursor + 1`, straight
+                // into the cache. No page acknowledgement, no timeout. Drained
+                // here rather than in a select arm (see `window.woken()`).
+                let run = window.take_run(last_broadcast_sequence, page);
+                if let (Some(first), Some(last)) = (run.first(), run.last()) {
+                    let _span = tracing::info_span!(
+                        "obix.persistent_cache.memory_feed",
+                        first = u64::from(first.sequence()),
+                        last = u64::from(last.sequence()),
+                        rows = run.len() as u64,
+                    )
+                    .entered();
+                    for row in run {
+                        (persistent_cache, last_broadcast_sequence) =
+                            Self::insert_into_cache_and_maybe_broadcast(
+                                persistent_cache,
+                                row,
+                                &highest_known_sequence,
+                                &persistent_event_sender,
+                                last_broadcast_sequence,
+                                cache_size,
+                            );
+                    }
+                    last_progress_at = tokio::time::Instant::now();
+                }
+
+                // All fill policy (grace, abandonment proof, batching,
+                // cluster dedup) stays in the GapFiller; this loop only
+                // observes its own cursor and who owns progress toward it.
                 let cursor = last_broadcast_sequence;
                 feeder.cursor_reached(cursor);
+                window.publish_cursor(cursor);
                 let head = EventSequence::from(highest_known_sequence.load(Ordering::Relaxed));
-                let memory_next = feeder.memory_next(cursor);
+                let memory_next = window.front_after(cursor);
+                if memory_next == Some(cursor.next()) {
+                    // A capped run left more behind it.
+                    window.wake();
+                }
+
+                shed_unreported += window.take_shed();
+                if shed_unreported > 0
+                    && last_shed_report
+                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+                {
+                    record_window_shed(shed_unreported, u64::from(cursor), u64::from(head));
+                    shed_unreported = 0;
+                    last_shed_report = Some(tokio::time::Instant::now());
+                }
+
                 let lag = CursorLag {
                     cursor,
                     behind: cursor.next() <= head && !persistent_cache.contains_key(&cursor.next()),
                     distance: distance_to_unfed(cursor, head, memory_next),
                     memory_next,
+                    committed_ahead: window.shed_ahead_of(cursor),
                 };
 
-                match StallAction::determine(&lag, &stall, backfill_page_size as u64) {
+                match StallAction::determine(&lag, &stall, page as u64) {
                     StallAction::Nothing => {}
                     StallAction::ClearStall => {
                         stall.cleared();
@@ -936,6 +1006,11 @@ where
 
 #[tracing::instrument(name = "obix.persistent_cache.sequence_gap", level = "warn")]
 fn record_sequence_gap(last_broadcast_sequence: u64, next_in_cache: u64, highest_known: u64) {}
+
+/// Committed local rows the forward window did not hold: they are read back
+/// from the database. Sequence numbers and counts only.
+#[tracing::instrument(name = "obix.persistent_cache.window_shed", level = "warn")]
+fn record_window_shed(rows: u64, last_broadcast_sequence: u64, highest_known: u64) {}
 
 #[tracing::instrument(name = "obix.persistent_cache.no_receivers", level = "warn")]
 fn record_no_receivers(sequence: u64) {}
@@ -1038,6 +1113,7 @@ mod tests {
             behind: true,
             distance,
             memory_next: None,
+            committed_ahead: false,
         }
     }
 
@@ -1184,6 +1260,49 @@ mod tests {
         assert_eq!(
             determine(&below, &StallTracker::default()),
             StallAction::ReportStall
+        );
+    }
+
+    /// Rows known committed above the cursor but absent from memory skip the
+    /// distance threshold: one database probe settles them.
+    #[test]
+    fn committed_ahead_below_the_threshold_requests_catch_up() {
+        let lag = CursorLag {
+            committed_ahead: true,
+            ..behind(10, 1)
+        };
+        assert_eq!(
+            determine(&lag, &StallTracker::default()),
+            StallAction::RequestCatchUp
+        );
+    }
+
+    /// The probe found a hole at this very position: fall through to the
+    /// grace-gated stall report instead of probing again.
+    #[test]
+    fn committed_ahead_with_the_position_exhausted_reports_a_stall() {
+        let lag = CursorLag {
+            committed_ahead: true,
+            ..behind(10, 1)
+        };
+        let stall = StallTracker {
+            exhausted_at: Some(seq(10)),
+            ..Default::default()
+        };
+        assert_eq!(determine(&lag, &stall), StallAction::ReportStall);
+    }
+
+    /// Memory feeds `cursor + 1` right now: nothing else owns progress.
+    #[test]
+    fn committed_ahead_while_memory_feeds_the_cursor_does_nothing() {
+        let lag = CursorLag {
+            committed_ahead: true,
+            memory_next: Some(seq(11)),
+            ..behind(10, 1)
+        };
+        assert_eq!(
+            determine(&lag, &StallTracker::default()),
+            StallAction::Nothing
         );
     }
 

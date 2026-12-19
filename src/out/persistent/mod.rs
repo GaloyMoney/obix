@@ -2,6 +2,7 @@ mod cache;
 mod feeder;
 mod listener;
 mod sequencer;
+mod window;
 
 pub use cache::PersistentOutboxEventCache;
 pub(crate) use feeder::CacheFeeder;

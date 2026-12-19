@@ -173,7 +173,7 @@ async fn bulk_commit_larger_than_buffer_drains_at_page_speed() -> anyhow::Result
 
     let (_tracing_guard, spans) = SpanCounter::install_many(&[
         ("obix.persistent_cache.catch_up", None),
-        ("obix.persistent_cache.memory_feed", None),
+        ("obix.persistent_cache.memory_feed", Some("rows")),
     ]);
     let catch_up_spans = spans[0].clone();
     let memory_feed_spans = spans[1].clone();
@@ -185,6 +185,7 @@ async fn bulk_commit_larger_than_buffer_drains_at_page_speed() -> anyhow::Result
             .event_buffer_size(1_000)
             .event_cache_size(1_000)
             .backfill_page_size(1_000)
+            .forward_window(TOTAL as usize)
             .build(),
     )
     .await?;
@@ -236,27 +237,27 @@ async fn bulk_commit_larger_than_buffer_drains_at_page_speed() -> anyhow::Result
         "a local commit already held in memory must never be re-read from the database"
     );
     assert_eq!(
-        memory_feed_spans.count(),
-        1,
-        "expected exactly one memory-feed span for one uninterrupted local batch"
+        memory_feed_spans.field_sum(),
+        TOTAL,
+        "every row of the commit must have been fed from memory"
     );
 
     Ok(())
 }
 
 /// Counted observation against a *standing* trigger: twenty commits, each
-/// re-arming the condition, must produce exactly one `memory_feed` span each —
-/// never one per page or per loop iteration.
+/// re-arming the condition, must be fed from memory in full — the `memory_feed`
+/// spans' `rows` add up to every row committed.
 #[tokio::test]
 #[file_serial]
-async fn local_commits_are_fed_from_memory_one_span_per_batch() -> anyhow::Result<()> {
+async fn local_commits_are_fed_from_memory() -> anyhow::Result<()> {
     const COMMITS: u64 = 20;
     const PER_COMMIT: u64 = 2_000;
     const TOTAL: u64 = COMMITS * PER_COMMIT;
 
     let (_tracing_guard, spans) = SpanCounter::install_many(&[
         ("obix.persistent_cache.catch_up", None),
-        ("obix.persistent_cache.memory_feed", None),
+        ("obix.persistent_cache.memory_feed", Some("rows")),
     ]);
     let catch_up_spans = spans[0].clone();
     let memory_feed_spans = spans[1].clone();
@@ -322,10 +323,9 @@ async fn local_commits_are_fed_from_memory_one_span_per_batch() -> anyhow::Resul
          catch-up branch must never engage"
     );
     assert_eq!(
-        memory_feed_spans.count(),
-        COMMITS as usize,
-        "expected exactly one memory-feed span per commit ({COMMITS} commits) — \
-         never one per page and never one per loop re-evaluation"
+        memory_feed_spans.field_sum(),
+        TOTAL,
+        "every row of all {COMMITS} commits must have been fed from memory"
     );
 
     Ok(())
@@ -389,7 +389,7 @@ async fn small_buffer_large_local_commit_is_fed_from_memory() -> anyhow::Result<
 
     let (_tracing_guard, spans) = SpanCounter::install_many(&[
         ("obix.persistent_cache.catch_up", None),
-        ("obix.persistent_cache.memory_feed", None),
+        ("obix.persistent_cache.memory_feed", Some("rows")),
     ]);
     let catch_up_spans = spans[0].clone();
     let memory_feed_spans = spans[1].clone();
@@ -439,10 +439,10 @@ async fn small_buffer_large_local_commit_is_fed_from_memory() -> anyhow::Result<
          must never engage"
     );
     assert_eq!(
-        memory_feed_spans.count(),
-        1,
-        "expected exactly one memory-feed span for one uninterrupted local batch, \
-         however many pages it took to drain"
+        memory_feed_spans.field_sum(),
+        TOTAL,
+        "every row of the commit must have been fed from memory, however many \
+         pages it took to drain"
     );
 
     // Independently confirm nothing is missing from persistent storage: a
