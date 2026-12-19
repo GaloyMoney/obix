@@ -152,6 +152,18 @@ where
             .map(|(key, _)| *key)
     }
 
+    /// Highest sequence in `candidates` that is not currently held in the
+    /// window.
+    pub(crate) fn highest_unheld(
+        &self,
+        candidates: impl IntoIterator<Item = EventSequence>,
+    ) -> Option<EventSequence> {
+        let mut candidates = candidates.into_iter().peekable();
+        candidates.peek()?;
+        let map = self.lock();
+        candidates.filter(|seq| !map.contains_key(seq)).max()
+    }
+
     pub(crate) fn publish_cursor(&self, cursor: EventSequence) {
         self.inner
             .cursor
@@ -361,5 +373,17 @@ mod tests {
         window.publish_cursor(seq(6));
         window.admit(rows([]));
         assert_eq!(window.len(), 4);
+    }
+
+    #[test]
+    fn highest_unheld_skips_held_rows_and_returns_highest_absent() {
+        let window = ForwardWindow::<()>::new(100, seq(0));
+        window.admit(rows([1, 20]));
+        assert_eq!(window.highest_unheld([]), None);
+        assert_eq!(window.highest_unheld([seq(1), seq(20)]), None);
+        assert_eq!(
+            window.highest_unheld([seq(1), seq(10), seq(15), seq(20)]),
+            Some(seq(15))
+        );
     }
 }

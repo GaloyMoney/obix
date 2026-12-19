@@ -1770,3 +1770,131 @@ async fn a_shed_tail_below_the_catch_up_threshold_is_read_back_by_a_probe() -> a
 
     Ok(())
 }
+
+/// A wide remote notification whose `max_sequence` is already below
+/// `highest_known_sequence` (advanced by a higher local commit) must still set
+/// `committed_ahead` so the cache loop probes immediately instead of waiting
+/// out `gap_fill_grace` when a nearby window front keeps `distance` below the
+/// catch-up threshold.
+#[tokio::test]
+#[file_serial]
+async fn a_remote_commit_covered_by_local_head_is_still_probed() -> anyhow::Result<()> {
+    const REMOTE_LO: u64 = 30;
+    const LOCAL_MID: u64 = 20;
+    const REMOTE_HI: u64 = 80;
+    const LOCAL_HI: u64 = 10;
+    const TOTAL: u64 = REMOTE_LO + LOCAL_MID + REMOTE_HI + LOCAL_HI;
+    let grace = std::time::Duration::from_secs(10);
+
+    let (_tracing_guard, spans) = SpanCounter::install_many(&[
+        ("obix.persistent_cache.catch_up", Some("rows")),
+        ("obix.persistent_cache.memory_feed", Some("rows")),
+    ]);
+    let catch_up_spans = spans[0].clone();
+    let memory_feed_spans = spans[1].clone();
+
+    let pool = init_pool().await?;
+    let outbox = init_outbox::<TestEvent>(
+        &pool,
+        MailboxConfig::builder()
+            .event_buffer_size(200)
+            .backfill_page_size(100)
+            .gap_fill_grace(grace)
+            .build(),
+    )
+    .await?;
+
+    let mut listener = outbox.listen_persisted(None);
+
+    // Remote transaction claims sequences 1..=30 while staying open.
+    let mut remote_tx = pool.begin().await?;
+    for n in 0..REMOTE_LO {
+        sqlx::query("INSERT INTO persistent_outbox_events (payload) VALUES ($1::jsonb)")
+            .bind(format!(r#"{{"Ping": {n}}}"#))
+            .execute(&mut *remote_tx)
+            .await?;
+    }
+
+    // Local commit lands at 31..=50 in the forward window: distance from cursor
+    // 0 to the window front is 30, well below the 100-row catch-up threshold.
+    let mut op = outbox.begin_op().await?;
+    outbox
+        .publish_all_persisted(
+            &mut op,
+            (REMOTE_LO..REMOTE_LO + LOCAL_MID).map(TestEvent::Ping),
+        )
+        .await?;
+    op.commit().await?;
+
+    // Same remote transaction claims 51..=130, making its bounding range
+    // 1..=130 (width 130 > feed page 100, so declined for immediate fetch).
+    for n in (REMOTE_LO + LOCAL_MID)..(REMOTE_LO + LOCAL_MID + REMOTE_HI) {
+        sqlx::query("INSERT INTO persistent_outbox_events (payload) VALUES ($1::jsonb)")
+            .bind(format!(r#"{{"Ping": {n}}}"#))
+            .execute(&mut *remote_tx)
+            .await?;
+    }
+
+    // Higher local commit lands at 131..=140, advancing highest_known_sequence
+    // past the remote transaction's max_sequence (130) before its notification.
+    let mut op = outbox.begin_op().await?;
+    outbox
+        .publish_all_persisted(
+            &mut op,
+            (REMOTE_LO + LOCAL_MID + REMOTE_HI..TOTAL).map(TestEvent::Ping),
+        )
+        .await?;
+    op.commit().await?;
+
+    // Let the cache loop observe both local commits while remote_tx is still
+    // open: distance is 30 < 100 and nothing is committed ahead yet.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        catch_up_spans.count(),
+        0,
+        "no catch-up probe should run while the remote transaction is still open"
+    );
+
+    let remote_max = REMOTE_LO + LOCAL_MID + REMOTE_HI;
+    let committed_at = tokio::time::Instant::now();
+    remote_tx.commit().await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT pg_notify('persistent_outbox_events', \
+         '{{\"min_sequence\": 1, \"max_sequence\": {remote_max}}}')"
+    )))
+    .execute(&pool)
+    .await?;
+
+    let received = take_n(&mut listener, TOTAL, std::time::Duration::from_secs(5)).await?;
+    assert!(
+        committed_at.elapsed() < std::time::Duration::from_secs(5),
+        "remote commit must be probed immediately, not wait out the {grace:?} grace"
+    );
+    for (i, event) in received.iter().enumerate() {
+        assert_eq!(u64::from(event.sequence), (i + 1) as u64);
+        assert_eq!(event.payload, Some(TestEvent::Ping(i as u64)));
+    }
+    // `Feeder::db_catch_up` records `rows` on the span after `await_consumed`
+    // wakes up, which races slightly with `listener` receiving the last row.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while catch_up_spans.field_sum() < REMOTE_LO + REMOTE_HI
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        catch_up_spans.count() >= 1,
+        "remote commit must trigger a database catch-up probe"
+    );
+    assert_eq!(
+        catch_up_spans.field_sum(),
+        REMOTE_LO + REMOTE_HI,
+        "database catch-up must read both remote segments without re-reading local rows"
+    );
+    assert!(
+        memory_feed_spans.field_sum() >= LOCAL_HI,
+        "local rows must still drain from memory"
+    );
+
+    Ok(())
+}

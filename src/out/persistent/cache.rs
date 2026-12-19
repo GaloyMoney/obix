@@ -842,6 +842,7 @@ where
                                 let mut resync_needed = false;
                                 let mut fetch_range: Option<(EventSequence, EventSequence)> = None;
                                 let mut claimed_head: Option<EventSequence> = None;
+                                let mut notified_endpoints: Vec<EventSequence> = Vec::new();
                                 let mut messages = vec![message];
                                 while let Ok(message) = notification_receiver.try_recv() {
                                     messages.push(message);
@@ -869,6 +870,13 @@ where
                                                     None => notified.max_sequence,
                                                 });
                                                 if let Some((after, up_to)) = notified.missing {
+                                                    notified_endpoints.push(notified.min_sequence);
+                                                    if notified.max_sequence
+                                                        != notified.min_sequence
+                                                    {
+                                                        notified_endpoints
+                                                            .push(notified.max_sequence);
+                                                    }
                                                     fetch_range = Some(match fetch_range {
                                                         Some((lo, hi)) => {
                                                             (lo.min(after), hi.max(up_to))
@@ -969,16 +977,35 @@ where
                                                     stall.rearm_exhaustion();
                                                 }
                                                 // Committed, and not in memory:
-                                                // the claim named rows past
-                                                // everything this process
-                                                // knew. A claim at or below
-                                                // the old head is a local
-                                                // commit already in the window
-                                                // (or a shed row, tracked
-                                                // there).
-                                                if claim_advances {
-                                                    notified_high =
-                                                        notified_high.max(clamped_up_to);
+                                                // any notified endpoint above
+                                                // the cursor that neither the
+                                                // cache nor the forward window
+                                                // holds belongs to a remote
+                                                // commit (or a shed local row,
+                                                // already tracked there).
+                                                // Checked against the window
+                                                // directly rather than
+                                                // `claim_advances`, because a
+                                                // local commit or head resync
+                                                // can already have moved
+                                                // `highest_known_sequence` past
+                                                // a remote notification.
+                                                if let Some(unheld) = window.highest_unheld(
+                                                    notified_endpoints
+                                                        .iter()
+                                                        .map(|&seq| {
+                                                            EventSequence::from(
+                                                                u64::from(seq)
+                                                                    .min(u64::from(confirmed_head)),
+                                                            )
+                                                        })
+                                                        .filter(|&seq| {
+                                                            seq > last_broadcast_sequence
+                                                                && !persistent_cache
+                                                                    .contains_key(&seq)
+                                                        }),
+                                                ) {
+                                                    notified_high = notified_high.max(unheld);
                                                 }
                                             }
                                         }
