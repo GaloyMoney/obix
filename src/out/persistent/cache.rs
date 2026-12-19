@@ -236,6 +236,9 @@ where
         let (backfill_send, backfill_recv) = mpsc::unbounded_channel();
         let (cache_fill_send, cache_fill_recv) = broadcast::channel(config.event_buffer_size);
         let (persistent_event_sender, _) = broadcast::channel(config.event_buffer_size);
+        // Wake-ups for parked backfills: sequence numbers only, never rows, so
+        // a lagged receiver loses a hint (the probe backstops it), not data.
+        let (resolved_tx, _) = broadcast::channel::<EventSequence>(1024);
 
         let highest_known_sequence = Arc::new(AtomicU64::from(
             Tables::highest_known_persistent_sequence(pool).await?,
@@ -260,6 +263,7 @@ where
             persistent_event_sender.clone(),
             highest_known_sequence.clone(),
             window,
+            resolved_tx,
             backfill_recv,
             cache_fill_recv,
             cache_fill_send.clone(),
@@ -291,6 +295,7 @@ where
         event: InsertTransport<P>,
         highest_known_sequence: &AtomicU64,
         persistent_event_sender: &broadcast::Sender<InsertTransport<P>>,
+        resolved: &broadcast::Sender<EventSequence>,
         mut last_broadcast_sequence: EventSequence,
         cache_size: usize,
     ) -> (
@@ -300,6 +305,13 @@ where
         use std::ops::Bound;
 
         let sequence = event.sequence();
+        // Every row the loop receives, from any source, passes through here, so
+        // this is the one place a parked backfill learns that its sequence
+        // resolved. A hint only (sequence numbers, never rows): the probe in
+        // `park_until_resolved` still decides.
+        if resolved.receiver_count() > 0 {
+            let _ = resolved.send(sequence);
+        }
         let highest_known = highest_known_sequence.load(Ordering::Relaxed);
 
         // Skip events that are too old to be useful, but never let the
@@ -340,15 +352,15 @@ where
 
     /// How long a parked backfill waits before re-reading regardless of
     /// wake-up signals, and how long it backs off after a transient page
-    /// read error. The cache-fill wake-up makes typical resumption
+    /// read error. The sequence-hint wake-up makes typical resumption
     /// immediate; this interval only bounds the lost-signal worst case.
     const BACKFILL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
     /// Park a stalled backfill until its needed sequence plausibly
-    /// resolved: woken by that exact sequence arriving on the cache-fill
-    /// stream (every resolution path lands there — in-process post-commit
-    /// broadcast, notification fetch, the GapFiller's placeholders and
-    /// compensations), or, once the retry interval elapses, by an
+    /// resolved: woken by that exact sequence being hinted by the cache loop
+    /// (every resolution path passes through it — the forward window,
+    /// notification fetch, the GapFiller's placeholders and compensations,
+    /// database catch-up), or, once the retry interval elapses, by an
     /// authoritative index probe as the lost-signal backstop. The wake-up
     /// is a hint, never trusted as data; the probe is the one that decides,
     /// which keeps a park behind a slow or abandoned sequence costing one
@@ -363,14 +375,14 @@ where
     /// subscription is instead visible to the page read itself.
     async fn park_until_resolved(
         pool: &sqlx::PgPool,
-        mut wakeup: broadcast::Receiver<InsertTransport<P>>,
+        mut wakeup: broadcast::Receiver<EventSequence>,
         needed: EventSequence,
     ) {
         loop {
             let deadline = tokio::time::Instant::now() + Self::BACKFILL_RETRY_INTERVAL;
             loop {
                 match tokio::time::timeout_at(deadline, wakeup.recv()).await {
-                    Ok(Ok(delivery)) if delivery.sequence() == needed => return,
+                    Ok(Ok(sequence)) if sequence == needed => return,
                     Ok(Ok(_)) => {}
                     // Dropped wake-ups are still only hints: re-subscribe at
                     // the tail, then let the probe decide. A resolution
@@ -419,7 +431,7 @@ where
         start_after: EventSequence,
         sender: mpsc::Sender<InsertTransport<P>>,
         cache_snapshot: imbl::OrdMap<EventSequence, InsertTransport<P>>,
-        cache_fill_sender: broadcast::Sender<InsertTransport<P>>,
+        resolved: broadcast::Sender<EventSequence>,
         highest: EventSequence,
         page_size: usize,
         init_head: u64,
@@ -460,7 +472,7 @@ where
             // below) so no resolution falls between them, but after the
             // demand gate — `reserve` blocks as long as the consumer takes,
             // and a receiver held across that wait enters the park lagged.
-            let wakeup = cache_fill_sender.subscribe();
+            let wakeup = resolved.subscribe();
 
             let select_from = current_sequence;
             // One span per page read — the only place this path's cost is
@@ -496,7 +508,6 @@ where
                 if delivery.sequence() != current_sequence.next() {
                     break;
                 }
-                let _ = cache_fill_sender.send(delivery.clone());
                 if sender.send(delivery).await.is_err() {
                     return;
                 }
@@ -623,6 +634,7 @@ where
         persistent_event_sender: broadcast::Sender<InsertTransport<P>>,
         highest_known_sequence: Arc<AtomicU64>,
         window: ForwardWindow<P>,
+        resolved: broadcast::Sender<EventSequence>,
         mut backfill_request: mpsc::UnboundedReceiver<(
             EventSequence,
             mpsc::Sender<InsertTransport<P>>,
@@ -676,7 +688,7 @@ where
                                     start_after,
                                     sender,
                                     cache_snapshot,
-                                    cache_fill_sender.clone(),
+                                    resolved.clone(),
                                     highest,
                                     backfill_page_size,
                                     init_head,
@@ -725,6 +737,7 @@ where
                                         event,
                                         &highest_known_sequence,
                                         &persistent_event_sender,
+                                        &resolved,
                                         last_broadcast_sequence,
                                         cache_size,
                                     );
@@ -736,6 +749,7 @@ where
                                             event,
                                             &highest_known_sequence,
                                             &persistent_event_sender,
+                                            &resolved,
                                             last_broadcast_sequence,
                                             cache_size,
                                         );
@@ -934,6 +948,7 @@ where
                                 row,
                                 &highest_known_sequence,
                                 &persistent_event_sender,
+                                &resolved,
                                 last_broadcast_sequence,
                                 cache_size,
                             );
