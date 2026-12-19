@@ -1,3 +1,11 @@
+# [obix release v0.22.1](https://github.com/GaloyMoney/obix/releases/tag/0.22.1)
+
+
+
+### Features
+
+- Bounded forward window and lossless cache-fill (#210)
+
 # [obix release v0.22.0](https://github.com/GaloyMoney/obix/releases/tag/0.22.0)
 
 
