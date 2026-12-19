@@ -119,6 +119,10 @@ pub const DEFAULT_COMMIT_CHECKPOINT_INTERVAL: std::time::Duration =
 /// read-count-sensitive callers should opt into deliberately.
 pub const DEFAULT_BACKFILL_READ_AHEAD: usize = 1;
 
+/// How far ahead of the broadcast cursor committed local rows are held in
+/// memory, in rows. See `MailboxConfig::forward_window`.
+pub const DEFAULT_FORWARD_WINDOW: usize = 65_536;
+
 /// Whether this outbox runs the commit-ordered lane. Opt-in: the fold passes
 /// over every event, in every process that runs the outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -151,6 +155,17 @@ pub struct MailboxConfig {
     /// have room before issuing a read, but the read itself is this size.
     #[builder(default = DEFAULT_BACKFILL_PAGE_SIZE)]
     pub backfill_page_size: usize,
+    /// How many rows ahead of the broadcast cursor a committed local row is
+    /// held in memory; see [`DEFAULT_FORWARD_WINDOW`]. A local row whose
+    /// sequence is above `cursor + forward_window` is not held: it is read
+    /// back from the database when the cursor gets there, at page speed.
+    ///
+    /// This counts rows, not bytes: size it as `forward_window` times the
+    /// typical event size, per outbox. `0` disables the memory path, so every
+    /// row is read back from the database. It does not change
+    /// `event_cache_size` or `event_buffer_size`.
+    #[builder(default = DEFAULT_FORWARD_WINDOW)]
+    pub forward_window: usize,
     /// Pages the backfill reader may hold in flight ahead of the consumer;
     /// see [`DEFAULT_BACKFILL_READ_AHEAD`]. `0` is treated as `1`.
     ///
@@ -213,6 +228,24 @@ pub struct MailboxConfig {
     /// never writes the column. This is not the es-entity `EventContext`:
     /// the application chooses what the closure returns.
     pub event_context_source: Option<EventContextSource>,
+}
+
+impl MailboxConfig {
+    /// Rows one hand-over to the cache loop may carry: a page, but never
+    /// more than half the listener broadcast, so the loop's own bursts do
+    /// not lag tip listeners.
+    pub(crate) fn feed_page_size(&self) -> usize {
+        self.backfill_page_size
+            .clamp(1, (self.event_buffer_size / 2).max(1))
+    }
+
+    /// How far above the cursor the cache itself will hold a row. Covers a
+    /// database page, a gap-filler page and a notified range next to the
+    /// cursor. Deliberately independent of `forward_window`, so
+    /// `forward_window(0)` still delivers.
+    pub(crate) fn cache_forward_bound(&self) -> u64 {
+        2 * self.backfill_page_size.max(1) as u64
+    }
 }
 
 #[cfg(test)]

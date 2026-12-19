@@ -17,6 +17,18 @@ pub async fn init_pool() -> anyhow::Result<sqlx::PgPool> {
     Ok(pool)
 }
 
+/// [`init_pool`] with an explicit connection cap, for tests that hold many
+/// transactions open at once.
+pub async fn init_pool_sized(max_connections: u32) -> anyhow::Result<sqlx::PgPool> {
+    let pg_con = std::env::var("PG_CON").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max_connections)
+        .connect(&pg_con)
+        .await?;
+    obix::migrate::run::<TestTables>(&pool).await?;
+    Ok(pool)
+}
+
 pub async fn wipeout_inbox_tables(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     sqlx::query!("TRUNCATE inbox_events").execute(pool).await?;
 
