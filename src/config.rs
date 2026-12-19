@@ -238,6 +238,14 @@ impl MailboxConfig {
         self.backfill_page_size
             .clamp(1, (self.event_buffer_size / 2).max(1))
     }
+
+    /// How far above the cursor the cache itself will hold a row. Covers a
+    /// database page, a gap-filler page and a notified range next to the
+    /// cursor. Deliberately independent of `forward_window`, so
+    /// `forward_window(0)` still delivers.
+    pub(crate) fn cache_forward_bound(&self) -> u64 {
+        2 * self.backfill_page_size.max(1) as u64
+    }
 }
 
 #[cfg(test)]

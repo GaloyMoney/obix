@@ -177,6 +177,112 @@ impl StallAction {
     }
 }
 
+/// Put one row into the cache and broadcast whatever run it completes.
+///
+/// Every row the loop receives, from any source, passes through here. It never
+/// skips a row above the cursor on age (see the threshold below), and it never
+/// *holds* one more than `forward_bound` above the cursor: such a row is
+/// committed, advances the head, and is read back when the cursor arrives.
+/// `held_back_high` records the highest such row, so the loop knows committed
+/// rows exist that the cache does not hold.
+#[allow(clippy::too_many_arguments)]
+fn insert_into_cache_and_maybe_broadcast<P>(
+    cache: imbl::OrdMap<EventSequence, InsertTransport<P>>,
+    event: InsertTransport<P>,
+    highest_known_sequence: &AtomicU64,
+    persistent_event_sender: &broadcast::Sender<InsertTransport<P>>,
+    resolved: &broadcast::Sender<EventSequence>,
+    mut last_broadcast_sequence: EventSequence,
+    cache_size: usize,
+    forward_bound: u64,
+    held_back_high: &mut EventSequence,
+) -> (
+    imbl::OrdMap<EventSequence, InsertTransport<P>>,
+    EventSequence,
+)
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    use std::ops::Bound;
+
+    let sequence = event.sequence();
+    // The one place a parked backfill learns that its sequence resolved. A
+    // hint only (sequence numbers, never rows): the probe in
+    // `park_until_resolved` still decides.
+    if resolved.receiver_count() > 0 {
+        let _ = resolved.send(sequence);
+    }
+    let highest_known = highest_known_sequence.load(Ordering::Relaxed);
+
+    // Skip events that are too old to be useful, but never let the
+    // threshold move past the broadcast cursor — events still required
+    // for the contiguity loop to advance (sequence > last_broadcast_sequence)
+    // must always reach the cache. Without this clamp, a burst that
+    // advances `highest_known` ahead of `last_broadcast_sequence`
+    // silently drops the events between them and permanently breaks
+    // broadcast (see lana-bank#5035).
+    let threshold = highest_known
+        .saturating_sub(cache_size as u64)
+        .min(u64::from(last_broadcast_sequence));
+    if u64::from(sequence) <= threshold {
+        return (cache, last_broadcast_sequence);
+    }
+
+    highest_known_sequence.fetch_max(u64::from(sequence), Ordering::AcqRel);
+
+    // Too far above the cursor to hold: the row is committed and will be
+    // read from the database when the cursor gets there.
+    if u64::from(sequence) > u64::from(last_broadcast_sequence).saturating_add(forward_bound) {
+        *held_back_high = (*held_back_high).max(sequence);
+        return (cache, last_broadcast_sequence);
+    }
+
+    let cache = cache.alter(|existing| existing.or(Some(event)), sequence);
+
+    for (seq, evt) in cache.range((Bound::Excluded(last_broadcast_sequence), Bound::Unbounded)) {
+        if *seq != last_broadcast_sequence.next() {
+            record_sequence_gap(
+                u64::from(last_broadcast_sequence),
+                u64::from(*seq),
+                highest_known_sequence.load(Ordering::Relaxed),
+            );
+            break;
+        }
+        last_broadcast_sequence = *seq;
+        if persistent_event_sender.send(evt.clone()).is_err() {
+            record_no_receivers(u64::from(*seq));
+        }
+    }
+
+    (cache, last_broadcast_sequence)
+}
+
+/// Drop history — rows at or below the cursor — down to `low_water` once the
+/// cache passes `high_water`. Never evicts a row above the cursor: those are
+/// committed rows the contiguity loop still needs.
+fn trim_history<P>(
+    cache: imbl::OrdMap<EventSequence, InsertTransport<P>>,
+    cursor: EventSequence,
+    high_water: usize,
+    low_water: usize,
+) -> imbl::OrdMap<EventSequence, InsertTransport<P>>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    if cache.len() <= high_water {
+        return cache;
+    }
+    let to_remove = cache.len() - low_water;
+    let Some((&split_key, _)) = cache.iter().nth(to_remove) else {
+        return cache;
+    };
+    // The split key itself is dropped with everything below it, so clamping
+    // to the cursor keeps every key above it.
+    let split_key = split_key.min(cursor);
+    let (_, right) = cache.split(&split_key);
+    right
+}
+
 /// Capacity of an insert-lane backfill channel: `page_size * read_ahead`
 /// events, with `0` read as `1` on both factors.
 fn backfill_channel_capacity(page_size: usize, read_ahead: usize) -> usize {
@@ -292,66 +398,6 @@ where
             _phantom: std::marker::PhantomData,
         };
         Ok(ret)
-    }
-
-    fn insert_into_cache_and_maybe_broadcast(
-        cache: imbl::OrdMap<EventSequence, InsertTransport<P>>,
-        event: InsertTransport<P>,
-        highest_known_sequence: &AtomicU64,
-        persistent_event_sender: &broadcast::Sender<InsertTransport<P>>,
-        resolved: &broadcast::Sender<EventSequence>,
-        mut last_broadcast_sequence: EventSequence,
-        cache_size: usize,
-    ) -> (
-        imbl::OrdMap<EventSequence, InsertTransport<P>>,
-        EventSequence,
-    ) {
-        use std::ops::Bound;
-
-        let sequence = event.sequence();
-        // Every row the loop receives, from any source, passes through here, so
-        // this is the one place a parked backfill learns that its sequence
-        // resolved. A hint only (sequence numbers, never rows): the probe in
-        // `park_until_resolved` still decides.
-        if resolved.receiver_count() > 0 {
-            let _ = resolved.send(sequence);
-        }
-        let highest_known = highest_known_sequence.load(Ordering::Relaxed);
-
-        // Skip events that are too old to be useful, but never let the
-        // threshold move past the broadcast cursor — events still required
-        // for the contiguity loop to advance (sequence > last_broadcast_sequence)
-        // must always reach the cache. Without this clamp, a burst that
-        // advances `highest_known` ahead of `last_broadcast_sequence`
-        // silently drops the events between them and permanently breaks
-        // broadcast (see lana-bank#5035).
-        let threshold = highest_known
-            .saturating_sub(cache_size as u64)
-            .min(u64::from(last_broadcast_sequence));
-        if u64::from(sequence) <= threshold {
-            return (cache, last_broadcast_sequence);
-        }
-
-        highest_known_sequence.fetch_max(u64::from(sequence), Ordering::AcqRel);
-        let cache = cache.alter(|existing| existing.or(Some(event)), sequence);
-
-        for (seq, evt) in cache.range((Bound::Excluded(last_broadcast_sequence), Bound::Unbounded))
-        {
-            if *seq != last_broadcast_sequence.next() {
-                record_sequence_gap(
-                    u64::from(last_broadcast_sequence),
-                    u64::from(*seq),
-                    highest_known_sequence.load(Ordering::Relaxed),
-                );
-                break;
-            }
-            last_broadcast_sequence = *seq;
-            if persistent_event_sender.send(evt.clone()).is_err() {
-                record_no_receivers(u64::from(*seq));
-            }
-        }
-
-        (cache, last_broadcast_sequence)
     }
 
     /// How long a parked backfill waits before re-reading regardless of
@@ -661,6 +707,7 @@ where
         let cache_size = config.event_cache_size;
         let backfill_page_size = config.backfill_page_size.max(1);
         let page = config.feed_page_size();
+        let forward_bound = config.cache_forward_bound();
         let high_water = cache_size * (100 + config.event_cache_trim_percent as usize) / 100;
         let low_water = cache_size * (100 - config.event_cache_trim_percent as usize) / 100;
         let idle_resync_interval = config.idle_resync_interval;
@@ -680,6 +727,12 @@ where
             // Rows the window shed that no `window_shed` span has reported
             // yet, and when one last did: at most one report per second.
             let mut shed_unreported: u64 = 0;
+            // The highest sequence known committed that the cache does not
+            // hold: a notified range the loop chose not to fetch, or a row it
+            // declined to hold this far above the cursor. Only ever a
+            // clamped, confirmed value (a notification payload is
+            // unauthenticated).
+            let mut notified_high = initial_sequence;
             let mut last_shed_report: Option<tokio::time::Instant> = None;
 
             loop {
@@ -743,7 +796,7 @@ where
                                     highest_known_sequence.load(Ordering::Relaxed);
 
                                 (persistent_cache, last_broadcast_sequence) =
-                                    Self::insert_into_cache_and_maybe_broadcast(
+                                    insert_into_cache_and_maybe_broadcast(
                                         persistent_cache,
                                         event,
                                         &highest_known_sequence,
@@ -751,11 +804,13 @@ where
                                         &resolved,
                                         last_broadcast_sequence,
                                         cache_size,
+                                        forward_bound,
+                                        &mut notified_high,
                                     );
 
                                 while let Ok(event) = cache_fill_receiver.try_recv() {
                                     (persistent_cache, last_broadcast_sequence) =
-                                        Self::insert_into_cache_and_maybe_broadcast(
+                                        insert_into_cache_and_maybe_broadcast(
                                             persistent_cache,
                                             event,
                                             &highest_known_sequence,
@@ -763,6 +818,8 @@ where
                                             &resolved,
                                             last_broadcast_sequence,
                                             cache_size,
+                                            forward_bound,
+                                            &mut notified_high,
                                         );
                                 }
 
@@ -887,20 +944,42 @@ where
                                         {
                                             let width = u64::from(clamped_up_to)
                                                 - u64::from(after);
-                                            if width <= backfill_page_size as u64 {
+                                            // Next to the cursor: nobody else
+                                            // will get there first.
+                                            let near = u64::from(after)
+                                                <= u64::from(last_broadcast_sequence)
+                                                    + backfill_page_size as u64;
+                                            if width <= page as u64 && near {
                                                 tokio::spawn(Self::fetch_notified_range(
                                                     pool.clone(),
                                                     after,
                                                     clamped_up_to,
                                                     cache_fill_sender.clone(),
                                                 ));
-                                            } else if u64::from(after)
-                                                <= u64::from(last_broadcast_sequence)
-                                            {
-                                                // Wider than a page: catch-up
-                                                // reads it on arrival. Re-armed
-                                                // only as this reaches back.
-                                                stall.rearm_exhaustion();
+                                            } else {
+                                                // Wider than a feed page, or
+                                                // far above the cursor: not
+                                                // fetched. The paced reader
+                                                // (or the cursor's arrival)
+                                                // reads it. Re-armed only as
+                                                // this reaches back.
+                                                if u64::from(after)
+                                                    <= u64::from(last_broadcast_sequence)
+                                                {
+                                                    stall.rearm_exhaustion();
+                                                }
+                                                // Committed, and not in memory:
+                                                // the claim named rows past
+                                                // everything this process
+                                                // knew. A claim at or below
+                                                // the old head is a local
+                                                // commit already in the window
+                                                // (or a shed row, tracked
+                                                // there).
+                                                if claim_advances {
+                                                    notified_high =
+                                                        notified_high.max(clamped_up_to);
+                                                }
                                             }
                                         }
                                     }
@@ -942,7 +1021,7 @@ where
                     .entered();
                     for row in run {
                         (persistent_cache, last_broadcast_sequence) =
-                            Self::insert_into_cache_and_maybe_broadcast(
+                            insert_into_cache_and_maybe_broadcast(
                                 persistent_cache,
                                 row,
                                 &highest_known_sequence,
@@ -950,6 +1029,8 @@ where
                                 &resolved,
                                 last_broadcast_sequence,
                                 cache_size,
+                                forward_bound,
+                                &mut notified_high,
                             );
                     }
                     last_progress_at = tokio::time::Instant::now();
@@ -983,7 +1064,7 @@ where
                     behind: cursor.next() <= head && !persistent_cache.contains_key(&cursor.next()),
                     distance: distance_to_unfed(cursor, head, memory_next),
                     memory_next,
-                    committed_ahead: window.shed_ahead_of(cursor),
+                    committed_ahead: window.shed_ahead_of(cursor) || notified_high > cursor,
                 };
 
                 match StallAction::determine(&lag, &stall, page as u64) {
@@ -1005,13 +1086,12 @@ where
                     }
                 }
 
-                if persistent_cache.len() > high_water {
-                    let to_remove = persistent_cache.len() - low_water;
-                    if let Some((&split_key, _)) = persistent_cache.iter().nth(to_remove) {
-                        let (_, right) = persistent_cache.split(&split_key);
-                        persistent_cache = right;
-                    }
-                }
+                persistent_cache = trim_history(
+                    persistent_cache,
+                    last_broadcast_sequence,
+                    high_water,
+                    low_water,
+                );
             }
         });
         Ok(OwnedTaskHandle::new(handle))
@@ -1365,5 +1445,122 @@ mod tests {
     #[test]
     fn distance_clamps_memory_beyond_head() {
         assert_eq!(distance_to_unfed(seq(10), seq(20), Some(seq(1000))), 10);
+    }
+
+    fn delivery(n: u64) -> InsertTransport<()> {
+        use crate::{out::event::OutboxEventId, sequence::CommitGroupId};
+        InsertTransport::insert(PersistentDelivery::from(Ok(PersistentOutboxEvent {
+            id: OutboxEventId::new(),
+            sequence: seq(n),
+            payload: None,
+            tracing_context: None,
+            event_context: None,
+            recorded_at: chrono::Utc::now(),
+            commit_group: CommitGroupId::from(0i64),
+        })))
+    }
+
+    fn cache_of(
+        keys: impl IntoIterator<Item = u64>,
+    ) -> imbl::OrdMap<EventSequence, InsertTransport<()>> {
+        keys.into_iter().map(|n| (seq(n), delivery(n))).collect()
+    }
+
+    /// A row more than `forward_bound` above the cursor is committed but not
+    /// held: the head still advances, the hint still fires, and the loop is
+    /// told a committed row exists that the cache does not hold.
+    #[test]
+    fn a_row_far_above_the_cursor_is_not_held_but_still_counts() {
+        let head = AtomicU64::new(10);
+        let (events, mut event_rx) = broadcast::channel(16);
+        let (resolved, mut hints) = broadcast::channel(16);
+        let mut held_back_high = seq(10);
+
+        let (cache, cursor) = insert_into_cache_and_maybe_broadcast(
+            imbl::OrdMap::new(),
+            delivery(500),
+            &head,
+            &events,
+            &resolved,
+            seq(10),
+            1_000,
+            100,
+            &mut held_back_high,
+        );
+
+        assert!(cache.is_empty());
+        assert_eq!(cursor, seq(10));
+        assert_eq!(head.load(Ordering::Relaxed), 500);
+        assert_eq!(held_back_high, seq(500));
+        assert_eq!(hints.try_recv().expect("hint emitted"), seq(500));
+        assert!(event_rx.try_recv().is_err(), "nothing broadcast");
+    }
+
+    /// At exactly `cursor + forward_bound` the row is held, and the row next
+    /// to the cursor advances it.
+    #[test]
+    fn rows_within_the_forward_bound_are_held_and_broadcast_in_order() {
+        let head = AtomicU64::new(10);
+        let (events, mut event_rx) = broadcast::channel(16);
+        let (resolved, _hints) = broadcast::channel(16);
+        let mut held_back_high = seq(10);
+
+        let (cache, cursor) = insert_into_cache_and_maybe_broadcast(
+            imbl::OrdMap::new(),
+            delivery(110),
+            &head,
+            &events,
+            &resolved,
+            seq(10),
+            1_000,
+            100,
+            &mut held_back_high,
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cursor, seq(10));
+        assert_eq!(held_back_high, seq(10));
+
+        let (cache, cursor) = insert_into_cache_and_maybe_broadcast(
+            cache,
+            delivery(11),
+            &head,
+            &events,
+            &resolved,
+            cursor,
+            1_000,
+            100,
+            &mut held_back_high,
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cursor, seq(11));
+        assert_eq!(event_rx.try_recv().expect("broadcast").sequence(), seq(11));
+    }
+
+    /// A trim never evicts a key above the cursor, even when the forward rows
+    /// alone exceed `low_water`.
+    #[test]
+    fn a_trim_keeps_every_key_above_the_cursor() {
+        // History 1..=50, cursor 50, forward rows 60..=159 (100 of them).
+        let cache = cache_of((1..=50).chain(60..=159));
+        let trimmed = trim_history(cache, seq(50), 120, 20);
+        for n in 60..=159 {
+            assert!(trimmed.contains_key(&seq(n)), "forward row {n} was evicted");
+        }
+        assert!(trimmed.len() <= 101, "history was not trimmed");
+    }
+
+    /// Below the high-water mark a trim does nothing.
+    #[test]
+    fn a_trim_below_high_water_is_a_no_op() {
+        let trimmed = trim_history(cache_of(1..=10), seq(5), 100, 20);
+        assert_eq!(trimmed.len(), 10);
+    }
+
+    /// With the cursor below every key, only the forward rows exist and none
+    /// may go.
+    #[test]
+    fn a_trim_with_only_forward_rows_evicts_nothing() {
+        let trimmed = trim_history(cache_of(101..=300), seq(100), 120, 20);
+        assert_eq!(trimmed.len(), 200);
     }
 }
