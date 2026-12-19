@@ -1,7 +1,7 @@
 use crate::error::ObixFault;
 use es_entity::errlanes::Laned;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tracing::Instrument;
 
 use std::collections::BTreeSet;
@@ -91,7 +91,7 @@ impl GapFiller {
         pool: &sqlx::PgPool,
         requests: mpsc::UnboundedReceiver<GapFillRequest>,
         tx: mpsc::UnboundedSender<GapFillRequest>,
-        cache_fill_sender: broadcast::Sender<Transport<InsertOrder, P>>,
+        cache_fill_sender: mpsc::Sender<Transport<InsertOrder, P>>,
         notifier_tx: mpsc::UnboundedSender<(EventSequence, EventSequence)>,
         config: &MailboxConfig,
     ) -> Self
@@ -149,7 +149,7 @@ where
     P: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     pool: sqlx::PgPool,
-    cache_fill_sender: broadcast::Sender<Transport<InsertOrder, P>>,
+    cache_fill_sender: mpsc::Sender<Transport<InsertOrder, P>>,
     notifier_tx: mpsc::UnboundedSender<(EventSequence, EventSequence)>,
     grace: std::time::Duration,
     batch_limit: usize,
@@ -320,7 +320,7 @@ where
             loop {
                 match Tables::fill_gaps::<P>(&pool, sequences.clone()).await {
                     Ok(placeholders) => {
-                        deliver_and_notify(&cache_fill_sender, &notifier_tx, placeholders);
+                        deliver_and_notify(&cache_fill_sender, &notifier_tx, placeholders).await;
                         return;
                     }
                     Err(error) => {
@@ -397,10 +397,16 @@ where
             };
         page_span.record("rows", events.len());
         let mut present = std::collections::HashSet::new();
+        let mut cache_open = true;
         for item in events {
             let delivery = Transport::insert(PersistentDelivery::from(item));
             present.insert(u64::from(delivery.sequence()));
-            let _ = self.cache_fill_sender.send(delivery);
+            // Awaited, so the cache loop paces this page; no lock or
+            // transaction is held here. Once the loop is gone, stop sending
+            // but keep reading `present`, so the missing set stays correct.
+            if cache_open && self.cache_fill_sender.send(delivery).await.is_err() {
+                cache_open = false;
+            }
         }
 
         let missing: Vec<EventSequence> = ((from + 1)..=fill_up_to)
@@ -524,6 +530,9 @@ where
                 let stall_set: std::collections::HashSet<u64> =
                     stall_batch.iter().map(|s| u64::from(*s)).collect();
                 let mut stall_range: Option<(EventSequence, EventSequence)> = None;
+                let mut cache_open = true;
+                // The fill lock was released when `fill_gaps_deduped`
+                // returned, so awaiting the cache loop here holds nothing.
                 for item in placeholders {
                     let delivery = Transport::insert(PersistentDelivery::from(item));
                     let sequence = delivery.sequence();
@@ -533,7 +542,9 @@ where
                             None => (sequence, sequence),
                         });
                     }
-                    let _ = self.cache_fill_sender.send(delivery);
+                    if cache_open && self.cache_fill_sender.send(delivery).await.is_err() {
+                        cache_open = false;
+                    }
                 }
                 if let Some(range) = stall_range {
                     let _ = self.notifier_tx.send(range);
@@ -557,17 +568,18 @@ where
     }
 }
 
-/// Deliver filled rows into the local cache-fill stream (which also wakes
-/// parked backfills) and report their `(min, max)` range to the debounced
-/// notifier so other processes resume reactively.
-fn deliver_and_notify<P>(
-    cache_fill_sender: &broadcast::Sender<Transport<InsertOrder, P>>,
+/// Deliver filled rows to the cache loop (which wakes parked backfills
+/// through its sequence-hint channel) and report their `(min, max)` range to
+/// the debounced notifier so other processes resume reactively.
+async fn deliver_and_notify<P>(
+    cache_fill_sender: &mpsc::Sender<Transport<InsertOrder, P>>,
     notifier_tx: &mpsc::UnboundedSender<(EventSequence, EventSequence)>,
     rows: PersistentEventRows<P>,
 ) where
     P: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     let mut range: Option<(EventSequence, EventSequence)> = None;
+    let mut cache_open = true;
     for item in rows {
         let delivery = Transport::insert(PersistentDelivery::from(item));
         let sequence = delivery.sequence();
@@ -575,7 +587,11 @@ fn deliver_and_notify<P>(
             Some((lo, hi)) => (lo.min(sequence), hi.max(sequence)),
             None => (sequence, sequence),
         });
-        let _ = cache_fill_sender.send(delivery);
+        // Awaited: the cache loop paces this. Once it is gone, stop sending
+        // but still report the range.
+        if cache_open && cache_fill_sender.send(delivery).await.is_err() {
+            cache_open = false;
+        }
     }
     if let Some(range) = range {
         let _ = notifier_tx.send(range);

@@ -192,7 +192,7 @@ where
     persistent_event_sender: broadcast::Sender<InsertTransport<P>>,
     backfill_request_send: mpsc::UnboundedSender<(EventSequence, mpsc::Sender<InsertTransport<P>>)>,
     backfill_buffer_size: usize,
-    cache_fill_sender: broadcast::Sender<InsertTransport<P>>,
+    cache_fill_sender: mpsc::Sender<InsertTransport<P>>,
     feeder: CacheFeeder<P>,
     _cache_loop_handle: OwnedTaskHandle,
     _feeder_handle: OwnedTaskHandle,
@@ -218,7 +218,7 @@ where
         self.highest_known_sequence.clone()
     }
 
-    pub fn cache_fill_sender(&self) -> broadcast::Sender<InsertTransport<P>> {
+    pub fn cache_fill_sender(&self) -> mpsc::Sender<InsertTransport<P>> {
         self.cache_fill_sender.clone()
     }
 
@@ -234,7 +234,11 @@ where
         gap_fill_tx: mpsc::UnboundedSender<GapFillRequest>,
     ) -> Result<Self, sqlx::Error> {
         let (backfill_send, backfill_recv) = mpsc::unbounded_channel();
-        let (cache_fill_send, cache_fill_recv) = broadcast::channel(config.event_buffer_size);
+        // Bounded and awaited: every producer (database reader, gap filler,
+        // notified-range fetch) is paced by the cache loop, and nothing is
+        // ever dropped.
+        let (cache_fill_send, cache_fill_recv) =
+            mpsc::channel::<InsertTransport<P>>(config.backfill_page_size.max(1));
         let (persistent_event_sender, _) = broadcast::channel(config.event_buffer_size);
         // Wake-ups for parked backfills: sequence numbers only, never rows, so
         // a lagged receiver loses a hint (the probe backstops it), not data.
@@ -569,12 +573,19 @@ where
         pool: sqlx::PgPool,
         after: EventSequence,
         up_to: EventSequence,
-        cache_fill_sender: broadcast::Sender<InsertTransport<P>>,
+        cache_fill_sender: mpsc::Sender<InsertTransport<P>>,
     ) {
         if let Ok(events) = Tables::load_events_in_range::<P>(&pool, after, up_to).await {
             for item in events {
-                let _ =
-                    cache_fill_sender.send(InsertTransport::insert(PersistentDelivery::from(item)));
+                // Awaited: the cache loop paces this. An error means the loop
+                // is gone, so there is nobody to fill.
+                if cache_fill_sender
+                    .send(InsertTransport::insert(PersistentDelivery::from(item)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
     }
@@ -639,8 +650,8 @@ where
             EventSequence,
             mpsc::Sender<InsertTransport<P>>,
         )>,
-        mut cache_fill_receiver: broadcast::Receiver<InsertTransport<P>>,
-        cache_fill_sender: broadcast::Sender<InsertTransport<P>>,
+        mut cache_fill_receiver: mpsc::Receiver<InsertTransport<P>>,
+        cache_fill_sender: mpsc::Sender<InsertTransport<P>>,
         mut notification_receiver: mpsc::Receiver<NotifyMessage>,
         gap_fill_tx: mpsc::UnboundedSender<GapFillRequest>,
         mut feeder: FeederHandle,
@@ -727,7 +738,7 @@ where
 
                     result = cache_fill_receiver.recv() => {
                         match result {
-                            Ok(event) => {
+                            Some(event) => {
                                 let watermark_before =
                                     highest_known_sequence.load(Ordering::Relaxed);
 
@@ -761,19 +772,7 @@ where
                                     last_progress_at = tokio::time::Instant::now();
                                 }
                             }
-                            Err(broadcast::error::RecvError::Lagged(n)) => {
-                                record_cache_fill_lagged(
-                                    n,
-                                    u64::from(last_broadcast_sequence),
-                                    highest_known_sequence.load(Ordering::Relaxed),
-                                );
-                                // A dropped delivery may have been the fill
-                                // that resolved the stall, or have carried
-                                // rows past the exhausted position.
-                                stall.rearm();
-                                continue;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
+                            None => {
                                 record_cache_fill_closed();
                                 break;
                             }
@@ -1054,13 +1053,6 @@ fn record_backfill_failed(fault: impl Into<ObixFault>, current_sequence: u64) {
     fields(otel.status_code = "ERROR"),
 )]
 fn record_backfill_channel_closed() {}
-
-#[tracing::instrument(
-    name = "obix.persistent_cache.cache_fill_lagged",
-    level = "error",
-    fields(otel.status_code = "ERROR"),
-)]
-fn record_cache_fill_lagged(dropped: u64, last_broadcast_sequence: u64, highest_known: u64) {}
 
 #[tracing::instrument(
     name = "obix.persistent_cache.cache_fill_closed",

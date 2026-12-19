@@ -13,7 +13,7 @@ use std::sync::{
 use crate::error::ObixFault;
 use es_entity::errlanes::Laned;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tracing::Instrument;
 
 use super::window::ForwardWindow;
@@ -28,7 +28,7 @@ use crate::{
     tables::MailboxTables,
 };
 
-/// What the cache-fill broadcast carries; `cache::InsertTransport` is the same
+/// What the cache-fill channel carries; `cache::InsertTransport` is the same
 /// alias, private to that module.
 type InsertTransport<P> = Transport<InsertOrder, P>;
 
@@ -185,7 +185,7 @@ impl FeederHandle {
 /// [`CacheFeeder`] and the cache loop's [`FeederHandle`].
 pub(crate) fn spawn<P, Tables>(
     pool: sqlx::PgPool,
-    cache_fill: broadcast::Sender<InsertTransport<P>>,
+    cache_fill: mpsc::Sender<InsertTransport<P>>,
     window: ForwardWindow<P>,
     highest_known: Arc<AtomicU64>,
     config: &MailboxConfig,
@@ -232,7 +232,7 @@ where
     P: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     pool: sqlx::PgPool,
-    cache_fill: broadcast::Sender<InsertTransport<P>>,
+    cache_fill: mpsc::Sender<InsertTransport<P>>,
     window: ForwardWindow<P>,
     cursor: watch::Receiver<EventSequence>,
     highest_known: Arc<AtomicU64>,
@@ -268,7 +268,9 @@ where
     /// in flight.
     async fn run(mut self) {
         while let Some(FeedRequest::CatchUp) = self.requests.recv().await {
-            let outcome = self.db_catch_up().await;
+            let Some(outcome) = self.db_catch_up().await else {
+                return;
+            };
             let _ = self.outcomes.send(outcome);
         }
     }
@@ -277,11 +279,13 @@ where
     /// window's front rather than the head. Bound and cursor are re-derived
     /// every iteration, so rows arriving mid-read lower the bound at once.
     /// Never writes.
-    async fn db_catch_up(&mut self) -> CatchUpOutcome {
+    ///
+    /// `None` when the cache loop is gone (its intake closed).
+    async fn db_catch_up(&mut self) -> Option<CatchUpOutcome> {
         let cursor = *self.cursor.borrow();
         let bound = self.read_bound(cursor);
         if cursor >= bound.until() {
-            return bound.reached();
+            return Some(bound.reached());
         }
 
         // Opened only now, after the no-op early return above, so "zero
@@ -297,11 +301,11 @@ where
         let mut pages: u64 = 0;
         let mut rows: u64 = 0;
         let outcome = async {
-            loop {
+            'read: loop {
                 let cursor = *self.cursor.borrow();
                 let bound = self.read_bound(cursor);
                 if cursor >= bound.until() {
-                    break bound.reached();
+                    break Some(bound.reached());
                 }
 
                 let read_size = self
@@ -326,10 +330,10 @@ where
                     .map(|event| InsertTransport::insert(PersistentDelivery::from(event)))
                     .collect();
                 let Some(first) = deliveries.first() else {
-                    break CatchUpOutcome::HoleAfter(cursor);
+                    break Some(CatchUpOutcome::HoleAfter(cursor));
                 };
                 if first.sequence() != cursor.next() {
-                    break CatchUpOutcome::HoleAfter(cursor);
+                    break Some(CatchUpOutcome::HoleAfter(cursor));
                 }
                 rows += deliveries.len() as u64;
                 let last = deliveries
@@ -337,7 +341,12 @@ where
                     .expect("checked non-empty above")
                     .sequence();
                 for delivery in &deliveries {
-                    let _ = self.cache_fill.send(delivery.clone());
+                    // Awaited, so the cache loop paces this read. An error
+                    // means the loop is gone: end the read, the supervisor
+                    // handles the rest.
+                    if self.cache_fill.send(delivery.clone()).await.is_err() {
+                        break 'read None;
+                    }
                 }
                 self.await_consumed(last).await;
             }
@@ -351,9 +360,10 @@ where
         span.record(
             "outcome",
             match &outcome {
-                CatchUpOutcome::AtHead => "at_head",
-                CatchUpOutcome::HoleAfter(_) => "hole",
-                CatchUpOutcome::ReachedMemory => "reached_memory",
+                Some(CatchUpOutcome::AtHead) => "at_head",
+                Some(CatchUpOutcome::HoleAfter(_)) => "hole",
+                Some(CatchUpOutcome::ReachedMemory) => "reached_memory",
+                None => "cache_loop_gone",
             },
         );
         outcome
