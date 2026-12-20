@@ -60,6 +60,7 @@ pub use tables::MailboxTables;
 pub use tables::{CatchUpRows, PersistentEventRows, SubscriptionRow};
 #[doc(hidden)]
 pub use tables::{
-    decode_persistent_event, record_ephemeral_event_type_undecodable,
-    record_ephemeral_payload_undecodable, record_tracing_context_undecodable,
+    RawJsonPayload, decode_persistent_event, decode_persistent_event_raw,
+    record_ephemeral_event_type_undecodable, record_ephemeral_payload_undecodable,
+    record_tracing_context_undecodable,
 };

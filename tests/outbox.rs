@@ -2456,3 +2456,46 @@ mod event_context {
         Ok(())
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LargeIntEvent {
+    unsigned: u128,
+    signed: i128,
+}
+
+#[tokio::test]
+#[file_serial]
+async fn persisted_128bit_integers_round_trip_through_db() -> anyhow::Result<()> {
+    let pool = init_pool().await?;
+    let outbox = init_outbox::<LargeIntEvent>(
+        &pool,
+        MailboxConfig::builder()
+            .commit_lane(obix::CommitLane::Enabled)
+            .build(),
+    )
+    .await?;
+
+    let expected = LargeIntEvent {
+        unsigned: u128::MAX,
+        signed: i128::MIN,
+    };
+
+    let mut tx = pool.begin().await?;
+    outbox
+        .publish_persisted_in_op(&mut tx, expected.clone())
+        .await?;
+    tx.commit().await?;
+
+    let mut insert = outbox.listen_persisted(Some(EventSequence::BEGIN));
+    let on_insert = tokio::time::timeout(std::time::Duration::from_secs(5), insert.next())
+        .await?
+        .expect("insert-lane event")?;
+    assert_eq!(on_insert.payload, Some(expected.clone()));
+
+    let mut commit = outbox.listen_commit_ordered(obix::CommitSequence::BEGIN)?;
+    let on_commit = tokio::time::timeout(std::time::Duration::from_secs(5), commit.next())
+        .await?
+        .expect("commit-lane event")?;
+    assert_eq!(on_commit.payload, Some(expected));
+    Ok(())
+}

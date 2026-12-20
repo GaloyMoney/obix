@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT event_type, payload AS \"payload!: obix::RawJsonPayload\", tracing_context, recorded_at\n            FROM ephemeral_outbox_events\n            WHERE event_type = $1\n            ORDER BY recorded_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "event_type",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "ephemeral_outbox_events",
+            "name": "event_type"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "payload!: obix::RawJsonPayload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "ephemeral_outbox_events",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "tracing_context",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "ephemeral_outbox_events",
+            "name": "tracing_context"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "recorded_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "ephemeral_outbox_events",
+            "name": "recorded_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "20b1c8e01599b8d873008e93e8378decfc190c83f427b34f5cb03de595707699"
+}

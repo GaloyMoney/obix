@@ -16,6 +16,9 @@ use crate::{
 #[cfg_attr(feature = "default-tables", obix(crate = "crate"))]
 pub struct DefaultMailboxTables;
 
+#[doc(hidden)]
+pub type RawJsonPayload = sqlx::types::Json<Box<serde_json::value::RawValue>>;
+
 /// Decode one stored persistent row into a delivery item, invoked from
 /// `MailboxTables` derive output. A `NULL` payload is a plain placeholder
 /// (`Ok` with `payload: None`); a payload that does not decode into the
@@ -27,9 +30,60 @@ pub struct DefaultMailboxTables;
 /// its fate is decided by consumer policy (see
 /// [`SingletonSubscriber::handle_undecodable`](crate::SingletonSubscriber::handle_undecodable)).
 ///
+/// Decodes directly from the raw JSON text rather than an intermediate
+/// `serde_json::Value` so 128-bit integers round-trip losslessly and the read
+/// path skips building a `Value` tree.
+///
 /// The `Err` arm is the delivery of an undecodable event rather than a
 /// failure path, so boxing it to shrink the `Result` would change the public
 /// stream item type for every consumer.
+#[doc(hidden)]
+#[allow(clippy::result_large_err)]
+pub fn decode_persistent_event_raw<P>(
+    id: OutboxEventId,
+    sequence: u64,
+    recorded_at: chrono::DateTime<chrono::Utc>,
+    tracing_context: Option<es_entity::context::TracingContext>,
+    event_context: Option<serde_json::Value>,
+    payload: Option<RawJsonPayload>,
+    commit_group: CommitGroupId,
+) -> Result<PersistentOutboxEvent<P>, UndecodableEventError>
+where
+    P: Serialize + DeserializeOwned + Send,
+{
+    let sequence = EventSequence::from(sequence);
+    let payload = match payload {
+        None => None,
+        Some(raw) => match serde_json::from_str::<P>(raw.0.get()) {
+            Ok(payload) => Some(payload),
+            Err(error) => {
+                record_persistent_payload_undecodable(&error, u64::from(sequence));
+                let raw_value = serde_json::from_str::<serde_json::Value>(raw.0.get())
+                    .unwrap_or(serde_json::Value::Null);
+                return Err(UndecodableEventError {
+                    id,
+                    sequence,
+                    recorded_at,
+                    failure: DecodeFailure {
+                        error: error.to_string(),
+                        raw: raw_value,
+                    },
+                    commit_group,
+                });
+            }
+        },
+    };
+    Ok(PersistentOutboxEvent {
+        id,
+        sequence,
+        payload,
+        tracing_context,
+        event_context,
+        recorded_at,
+        commit_group,
+    })
+}
+
 #[doc(hidden)]
 #[allow(clippy::result_large_err)]
 pub fn decode_persistent_event<P>(

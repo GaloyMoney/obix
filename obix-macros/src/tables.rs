@@ -194,13 +194,14 @@ FROM {}persistent_outbox_events_sequence_seq",
         // and batch-capped caller-side (`out::persistent::cache`).
         let load_next_page_query = format!(
             r#"
-            SELECT sequence AS "sequence!: i64", id AS "id!", payload, tracing_context, event_context, recorded_at AS "recorded_at!", commit_xid
-            FROM {}persistent_outbox_events
+            SELECT sequence AS "sequence!: i64", id AS "id!", payload AS "payload: {crate_path}::RawJsonPayload", tracing_context, event_context, recorded_at AS "recorded_at!", commit_xid
+            FROM {tbl}persistent_outbox_events
             WHERE sequence > $1
               AND sequence <= $1 + $2
             ORDER BY sequence ASC
             LIMIT $2"#,
-            table_prefix
+            tbl = table_prefix,
+            crate_path = crate_path,
         );
 
         // The contiguous run above `$1`, cut at the first gap. `win` finds the
@@ -223,7 +224,7 @@ FROM {}persistent_outbox_events_sequence_seq",
                 WHERE sequence > $1
                   AND sequence <= $1 + $2
             )
-            SELECT e.sequence AS "sequence!: i64", e.id AS "id!", e.payload,
+            SELECT e.sequence AS "sequence!: i64", e.id AS "id!", e.payload AS "payload: {crate_path}::RawJsonPayload",
                    e.tracing_context, e.event_context, e.recorded_at AS "recorded_at!", e.commit_xid
             FROM {tbl}persistent_outbox_events e
             WHERE e.sequence > $1
@@ -235,6 +236,7 @@ FROM {}persistent_outbox_events_sequence_seq",
               )
             ORDER BY e.sequence ASC"#,
             tbl = table_prefix,
+            crate_path = crate_path,
         );
 
         // Single index probe for a parked reader: has the sequence it is
@@ -265,29 +267,32 @@ FROM {}persistent_outbox_events_sequence_seq",
 
         let load_events_in_range_query = format!(
             r#"
-            SELECT id, sequence, payload, tracing_context, event_context, recorded_at, commit_xid
-            FROM {}persistent_outbox_events
+            SELECT id, sequence, payload AS "payload: {crate_path}::RawJsonPayload", tracing_context, event_context, recorded_at, commit_xid
+            FROM {tbl}persistent_outbox_events
             WHERE sequence > $1
               AND sequence <= $2
             ORDER BY sequence ASC"#,
-            table_prefix
+            tbl = table_prefix,
+            crate_path = crate_path,
         );
 
         let load_ephemeral_events_query_all = format!(
             r#"
-            SELECT event_type, payload, tracing_context, recorded_at
-            FROM {}ephemeral_outbox_events
+            SELECT event_type, payload AS "payload!: {crate_path}::RawJsonPayload", tracing_context, recorded_at
+            FROM {tbl}ephemeral_outbox_events
             ORDER BY recorded_at"#,
-            table_prefix
+            tbl = table_prefix,
+            crate_path = crate_path,
         );
 
         let load_ephemeral_events_query_filtered = format!(
             r#"
-            SELECT event_type, payload, tracing_context, recorded_at
-            FROM {}ephemeral_outbox_events
+            SELECT event_type, payload AS "payload!: {crate_path}::RawJsonPayload", tracing_context, recorded_at
+            FROM {tbl}ephemeral_outbox_events
             WHERE event_type = $1
             ORDER BY recorded_at"#,
-            table_prefix
+            tbl = table_prefix,
+            crate_path = crate_path,
         );
 
         // DO NOTHING, not DO UPDATE: a conflict means the sequence already
@@ -299,11 +304,12 @@ FROM {}persistent_outbox_events_sequence_seq",
         // post-commit broadcast/notification path or the next page read.
         let fill_gaps_query = format!(
             r#"
-            INSERT INTO {}persistent_outbox_events (sequence)
+            INSERT INTO {tbl}persistent_outbox_events (sequence)
             SELECT unnest($1::bigint[]) AS sequence
             ON CONFLICT (sequence) DO NOTHING
-            RETURNING id, sequence AS "sequence!: i64", payload, tracing_context, event_context, recorded_at, commit_xid AS "commit_xid!""#,
-            table_prefix
+            RETURNING id, sequence AS "sequence!: i64", payload AS "payload: {crate_path}::RawJsonPayload", tracing_context, event_context, recorded_at, commit_xid AS "commit_xid!""#,
+            tbl = table_prefix,
+            crate_path = crate_path,
         );
 
         // One statement, one round trip, auto-commit: assigns this
@@ -584,12 +590,13 @@ FROM {}persistent_outbox_events_sequence_seq",
         // loses no row; without it each fetch walks every partition's index.
         let load_group_members_query = format!(
             r#"
-            SELECT commit_xid, sequence AS "sequence!: i64", id, payload,
+            SELECT commit_xid, sequence AS "sequence!: i64", id, payload AS "payload: {crate_path}::RawJsonPayload",
                    tracing_context, event_context, recorded_at
             FROM {tbl}persistent_outbox_events
             WHERE commit_xid = ANY($1) AND sequence >= $2 AND payload IS NOT NULL
             ORDER BY commit_xid, sequence"#,
             tbl = table_prefix,
+            crate_path = crate_path,
         );
 
         // The commit fold's ordering input without its payload: sequence, group
@@ -690,7 +697,7 @@ FROM {}persistent_outbox_events_sequence_seq",
                             let payload = row.payload;
                             let event_context = row.event_context;
                             #deserialize_context
-                            let event = #crate_name::decode_persistent_event(
+                            let event = #crate_name::decode_persistent_event_raw(
                                 #crate_name::out::OutboxEventId::from(id),
                                 sequence as u64,
                                 recorded_at,
@@ -1026,7 +1033,7 @@ FROM {}persistent_outbox_events_sequence_seq",
                             .into_iter()
                             .map(|row| {
                                 #deserialize_context
-                                #crate_name::decode_persistent_event(
+                                #crate_name::decode_persistent_event_raw(
                                     #crate_name::out::OutboxEventId::from(row.id),
                                     row.sequence as u64,
                                     row.recorded_at,
@@ -1062,7 +1069,7 @@ FROM {}persistent_outbox_events_sequence_seq",
                             .into_iter()
                             .map(|row| {
                                 #deserialize_context
-                                #crate_name::decode_persistent_event(
+                                #crate_name::decode_persistent_event_raw(
                                     #crate_name::out::OutboxEventId::from(row.id),
                                     row.sequence as u64,
                                     row.recorded_at,
@@ -1141,7 +1148,7 @@ FROM {}persistent_outbox_events_sequence_seq",
                             .into_iter()
                             .map(|row| {
                                 #deserialize_context
-                                #crate_name::decode_persistent_event(
+                                #crate_name::decode_persistent_event_raw(
                                     #crate_name::out::OutboxEventId::from(row.id),
                                     row.sequence as u64,
                                     row.recorded_at,
@@ -1193,7 +1200,7 @@ FROM {}persistent_outbox_events_sequence_seq",
                             .into_iter()
                             .map(|row| {
                                 #deserialize_context
-                                #crate_name::decode_persistent_event(
+                                #crate_name::decode_persistent_event_raw(
                                     #crate_name::out::OutboxEventId::from(row.id),
                                     row.sequence as u64,
                                     row.recorded_at,
@@ -1243,7 +1250,7 @@ FROM {}persistent_outbox_events_sequence_seq",
                             .into_iter()
                             .map(|row| {
                                 #deserialize_context
-                                #crate_name::decode_persistent_event(
+                                #crate_name::decode_persistent_event_raw(
                                     #crate_name::out::OutboxEventId::from(row.id),
                                     row.sequence as u64,
                                     row.recorded_at,
@@ -1268,7 +1275,7 @@ FROM {}persistent_outbox_events_sequence_seq",
                     let pool = pool.clone();
 
                     async move {
-                        type RowData = (String, #crate_name::prelude::serde_json::Value, Option<#crate_name::prelude::serde_json::Value>, chrono::DateTime<chrono::Utc>);
+                        type RowData = (String, #crate_name::RawJsonPayload, Option<#crate_name::prelude::serde_json::Value>, chrono::DateTime<chrono::Utc>);
 
                         let rows: Vec<RowData> = if let Some(event_type) = event_type_filter {
                             sqlx::query!(
@@ -1293,8 +1300,8 @@ FROM {}persistent_outbox_events_sequence_seq",
 
                         let events = rows
                             .into_iter()
-                            .filter_map(|(event_type_str, payload_json, tracing_context_json, recorded_at)| {
-                                let payload = match #crate_name::prelude::serde_json::from_value(payload_json) {
+                            .filter_map(|(event_type_str, payload_raw, tracing_context_json, recorded_at)| {
+                                let payload = match #crate_name::prelude::serde_json::from_str(payload_raw.0.get()) {
                                     Ok(payload) => payload,
                                     Err(error) => {
                                         #crate_name::record_ephemeral_payload_undecodable(&error, &event_type_str);

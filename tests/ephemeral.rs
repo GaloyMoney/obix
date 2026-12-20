@@ -443,3 +443,36 @@ async fn raw_subscriber_hears_the_union_of_its_keys() -> anyhow::Result<()> {
     let _ = jobs.shutdown().await;
     Ok(())
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LargeIntEphemeral {
+    unsigned: u128,
+    signed: i128,
+}
+
+impl EphemeralEvent for LargeIntEphemeral {
+    const EVENT_TYPE: EphemeralEventType = EphemeralEventType::new("test.large_int");
+}
+
+#[tokio::test]
+#[file_serial]
+async fn ephemeral_128bit_integers_round_trip_through_db() -> anyhow::Result<()> {
+    let pool = init_pool().await?;
+    let ephemeral = init_ephemeral(&pool, EphemeralConfig::builder().build()).await?;
+    let mut listener = ephemeral.listen::<LargeIntEphemeral>();
+
+    let expected = LargeIntEphemeral {
+        unsigned: u128::MAX,
+        signed: i128::MIN,
+    };
+
+    let mut tx = pool.begin().await?;
+    ephemeral.publish_in_op(&mut tx, expected.clone()).await?;
+    tx.commit().await?;
+
+    let received = tokio::time::timeout(Duration::from_secs(5), listener.next())
+        .await?
+        .expect("ephemeral stream is open");
+    assert_eq!(received.payload, expected);
+    Ok(())
+}
