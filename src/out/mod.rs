@@ -298,6 +298,15 @@ where
     // `sqlx::Error` by `es_entity::operation::hooks::CommitHook::pre_commit`
     // (an es-entity trait, not yet errlanes-aware, out of scope here per the
     // adoption's constraints — see the PR description).
+    /// Publish one event inside `op`.
+    ///
+    /// # Payload contract
+    ///
+    /// The payload must serialize to JSON whose integers all fit in `u64` or
+    /// `i64`; a type that needs a larger value writes it as a string. A payload
+    /// that breaks this is refused before any row is written, as
+    /// [`sqlx::Error::Encode`] (returned here when `op` runs hooks immediately,
+    /// otherwise from the commit). The error never contains payload data.
     pub async fn publish_persisted_in_op(
         &self,
         op: &mut impl es_entity::AtomicOperation,
@@ -306,6 +315,10 @@ where
         self.publish_all_persisted(op, std::iter::once(event)).await
     }
 
+    /// Publish a batch inside `op`. If any one payload is refused (see the
+    /// payload contract on
+    /// [`publish_persisted_in_op`](Self::publish_persisted_in_op)), none of the
+    /// batch is written.
     pub async fn publish_all_persisted(
         &self,
         op: &mut impl es_entity::AtomicOperation,
