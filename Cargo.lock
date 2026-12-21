@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "obix"
-version = "0.22.3"
+version = "0.22.4-dev"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "obix-macros"
-version = "0.22.3"
+version = "0.22.4-dev"
 dependencies = [
  "darling",
  "proc-macro2",
