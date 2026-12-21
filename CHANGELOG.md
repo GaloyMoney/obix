@@ -1,3 +1,11 @@
+# [obix release v0.22.3](https://github.com/GaloyMoney/obix/releases/tag/0.22.3)
+
+
+
+### Bug Fixes
+
+- Reject payload integers outside the 64-bit range at write time (#213)
+
 # [obix release v0.22.2](https://github.com/GaloyMoney/obix/releases/tag/0.22.2)
 
 
