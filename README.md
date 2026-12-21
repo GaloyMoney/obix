@@ -246,6 +246,10 @@ The two streams are never merged: hold one listener per stream.
 
 An application may hand the outbox an `event_context_source`; its value is stored opaquely on every row of a publish and surfaced as `PersistentOutboxEvent::event_context`. obix does not read it; it is not the es-entity `EventContext` — the application chooses what crosses. It is attribution for exporters, not an input to handlers.
 
+### Payload contract
+
+A payload handed to obix (persistent or ephemeral) must serialize to JSON whose integers all fit in `u64` or `i64`. obix refuses anything else when it serializes the payload, before a row is written: a persistent publish fails with `sqlx::Error::Encode` (from `publish_persisted_in_op`, or from the commit when the operation defers its hooks), an ephemeral publish with an `ObixFault`. The error names the problem without quoting the value or any payload fragment. A type that needs a larger value, such as a 128-bit amount, writes it as a string, the way `cala-units` does.
+
 ## Errors and telemetry
 
 obix's public methods return one of four `errlanes` carriers. Every `Fail`

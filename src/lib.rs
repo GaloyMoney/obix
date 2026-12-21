@@ -15,6 +15,7 @@ mod handle;
 pub mod inbox;
 pub mod migrate;
 pub mod out;
+mod payload_json;
 mod sequence;
 mod tables;
 
@@ -50,6 +51,8 @@ pub use out::{
     SubscriptionStreamStatus, Subscriptions, Suspended, UndecodableDelivery, UndecodableEventError,
     WakeKey, WakeKeys,
 };
+#[doc(hidden)]
+pub use payload_json::{PayloadJson, serialize_payload, serialize_raw_payload};
 pub use sequence::{CommitGroupId, CommitSequence, EventSequence};
 #[doc(hidden)]
 pub use tables::CommitCheckpoint;

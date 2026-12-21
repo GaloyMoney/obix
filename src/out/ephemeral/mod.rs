@@ -117,8 +117,16 @@ where
     ///     let _ = outbox.publish(Statuses::Status(Status(1))).await;
     /// }
     /// ```
+    ///
+    /// # Payload contract
+    ///
+    /// The event must serialize to JSON whose integers all fit in `u64` or
+    /// `i64`; a type that needs a larger value writes it as a string. A
+    /// payload that breaks this is refused before anything is written, and the
+    /// stored row for its type is left as it was. The error never contains
+    /// payload data.
     pub async fn publish<T: EphemeralEvent>(&self, event: T) -> Result<(), ObixFault> {
-        let payload = serde_json::value::to_raw_value(&event)?;
+        let payload = crate::serialize_raw_payload(&event)?;
         let now = self.clock.manual_now();
         let event =
             Tables::persist_ephemeral_event(&self.pool, now, T::EVENT_TYPE, payload).await?;
@@ -126,12 +134,14 @@ where
         Ok(())
     }
 
+    /// [`publish`](Self::publish) inside `op`; the same payload contract
+    /// applies.
     pub async fn publish_in_op<T: EphemeralEvent>(
         &self,
         op: &mut impl es_entity::AtomicOperation,
         event: T,
     ) -> Result<(), ObixFault> {
-        let payload = serde_json::value::to_raw_value(&event)?;
+        let payload = crate::serialize_raw_payload(&event)?;
         let hook = hook::PersistEphemeralEvents::<Tables>::new(
             self.cache.cache_fill_sender().clone(),
             T::EVENT_TYPE,

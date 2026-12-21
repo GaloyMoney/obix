@@ -840,18 +840,23 @@ FROM {}persistent_outbox_events_sequence_seq",
                     let (lower, _) = events.size_hint();
                     let mut payloads = Vec::with_capacity(lower);
                     let mut serialized_events = Vec::with_capacity(lower);
+                    let mut serialize_error = None;
                     for e in events {
-                        let serialized_event = #crate_name::prelude::sqlx::types::Json(
-                            #crate_name::prelude::serde_json::value::to_raw_value(&e)
-                                .expect("Could not serialize payload"),
-                        );
+                        if serialize_error.is_none() {
+                            match #crate_name::serialize_payload(&e) {
+                                Ok(json) => serialized_events.push(json),
+                                Err(error) => serialize_error = Some(error),
+                            }
+                        }
                         payloads.push(e);
-                        serialized_events.push(serialized_event);
                     }
 
                     #extract_tracing
 
                     async move {
+                        if let Some(error) = serialize_error {
+                            return Err(#crate_name::prelude::sqlx::Error::Encode(Box::new(error)));
+                        }
                         if payloads.is_empty() {
                             return Ok(Vec::new());
                         }
@@ -895,18 +900,23 @@ FROM {}persistent_outbox_events_sequence_seq",
                     let (lower, _) = events.size_hint();
                     let mut payloads = Vec::with_capacity(lower);
                     let mut serialized_events = Vec::with_capacity(lower);
+                    let mut serialize_error = None;
                     for e in events {
-                        let serialized_event = #crate_name::prelude::sqlx::types::Json(
-                            #crate_name::prelude::serde_json::value::to_raw_value(&e)
-                                .expect("Could not serialize payload"),
-                        );
+                        if serialize_error.is_none() {
+                            match #crate_name::serialize_payload(&e) {
+                                Ok(json) => serialized_events.push(json),
+                                Err(error) => serialize_error = Some(error),
+                            }
+                        }
                         payloads.push(e);
-                        serialized_events.push(serialized_event);
                     }
 
                     #extract_tracing
 
                     async move {
+                        if let Some(error) = serialize_error {
+                            return Err(#crate_name::prelude::sqlx::Error::Encode(Box::new(error)));
+                        }
                         if payloads.is_empty() {
                             return Ok(Vec::new());
                         }
@@ -944,14 +954,13 @@ FROM {}persistent_outbox_events_sequence_seq",
                 where
                     P: #crate_name::prelude::serde::Serialize + #crate_name::prelude::serde::de::DeserializeOwned + Send
                 {
-                    let serialized_payload = #crate_name::prelude::sqlx::types::Json(
-                        #crate_name::prelude::serde_json::value::to_raw_value(&payload)
-                            .expect("Could not serialize payload"),
-                    );
+                    let serialized_payload = #crate_name::serialize_payload(&payload);
 
                     #extract_tracing
 
                     async move {
+                        let serialized_payload = serialized_payload
+                            .map_err(|error| #crate_name::prelude::sqlx::Error::Encode(Box::new(error)))?;
                         let row = sqlx::query!(
                             #persist_ephemeral_events_query,
                             event_type.as_str(),
@@ -980,14 +989,13 @@ FROM {}persistent_outbox_events_sequence_seq",
                     use #crate_name::prelude::es_entity::AtomicOperation;
 
                     let now = op.maybe_now();
-                    let serialized_payload = #crate_name::prelude::sqlx::types::Json(
-                        #crate_name::prelude::serde_json::value::to_raw_value(&payload)
-                            .expect("Could not serialize payload"),
-                    );
+                    let serialized_payload = #crate_name::serialize_payload(&payload);
 
                     #extract_tracing
 
                     async move {
+                        let serialized_payload = serialized_payload
+                            .map_err(|error| #crate_name::prelude::sqlx::Error::Encode(Box::new(error)))?;
                         let row = sqlx::query!(
                             #persist_ephemeral_events_query,
                             event_type.as_str(),
