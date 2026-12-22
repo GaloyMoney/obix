@@ -1,3 +1,11 @@
+# [obix release v0.22.5](https://github.com/GaloyMoney/obix/releases/tag/0.22.5)
+
+
+
+### Bug Fixes
+
+- Insert-lane head advances only after its rows are broadcast (#220)
+
 # [obix release v0.22.4](https://github.com/GaloyMoney/obix/releases/tag/0.22.4)
 
 
