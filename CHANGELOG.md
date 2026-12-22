@@ -1,3 +1,15 @@
+# [obix release v0.22.4](https://github.com/GaloyMoney/obix/releases/tag/0.22.4)
+
+
+
+### Bug Fixes
+
+- Request a backfill only on proof of a gap (#218)
+
+### Performance
+
+- Decode persisted payloads and tracing context directly from JSONB bytes (#216)
+
 # [obix release v0.22.3](https://github.com/GaloyMoney/obix/releases/tag/0.22.3)
 
 
