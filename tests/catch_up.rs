@@ -1898,3 +1898,85 @@ async fn a_remote_commit_covered_by_local_head_is_still_probed() -> anyhow::Resu
 
     Ok(())
 }
+
+/// Live insert-lane listeners keeping up with the broadcast stream must never
+/// trigger `obix.persistent_cache.backfill_page` queries when concurrent
+/// writers commit out of sequence order (advancing `highest_known_sequence`
+/// ahead of `last_broadcast_sequence`).
+#[tokio::test]
+#[file_serial]
+async fn concurrent_out_of_order_commits_trigger_zero_backfill_pages() -> anyhow::Result<()> {
+    const LISTENERS: usize = 5;
+    const ROUNDS: u64 = 10;
+    const AHEAD_PER_ROUND: u64 = 4;
+    const TOTAL: u64 = ROUNDS * (1 + AHEAD_PER_ROUND);
+
+    let (_tracing_guard, spans) =
+        SpanCounter::install_many(&[("obix.persistent_cache.backfill_page", Some("rows"))]);
+    let backfill_page_spans = spans[0].clone();
+
+    let pool = init_pool().await?;
+    let outbox = init_outbox::<TestEvent>(
+        &pool,
+        MailboxConfig::builder()
+            .event_buffer_size(256)
+            .backfill_page_size(100)
+            .gap_fill_grace(std::time::Duration::from_secs(10))
+            .build(),
+    )
+    .await?;
+
+    let mut listener_tasks = Vec::with_capacity(LISTENERS);
+    for _ in 0..LISTENERS {
+        let mut listener = outbox.listen_persisted(None);
+        listener_tasks.push(tokio::spawn(async move {
+            take_n(&mut listener, TOTAL, std::time::Duration::from_secs(10)).await
+        }));
+    }
+
+    let mut next_val = 0u64;
+    for _ in 0..ROUNDS {
+        // Hold open a transaction that allocates the frontier sequence so the
+        // following commit lands out of order ahead of `last_broadcast_sequence`.
+        let mut slow_op = outbox.begin_op().await?;
+        outbox
+            .publish_persisted_in_op(&mut slow_op, TestEvent::Ping(next_val))
+            .await?;
+        next_val += 1;
+
+        let mut fast_op = outbox.begin_op().await?;
+        outbox
+            .publish_all_persisted(
+                &mut fast_op,
+                (next_val..next_val + AHEAD_PER_ROUND).map(TestEvent::Ping),
+            )
+            .await?;
+        fast_op.commit().await?;
+        next_val += AHEAD_PER_ROUND;
+
+        // Give every live listener a chance to wake and poll while
+        // `highest_known_sequence` sits ahead of `last_broadcast_sequence`.
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        slow_op.commit().await?;
+        // Wait for the round's broadcast to wake all listeners before the next
+        // out-of-order round, mirroring steady-state traffic.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    for task in listener_tasks {
+        let received = task.await??;
+        assert_eq!(received.len() as u64, TOTAL);
+        for (idx, event) in received.iter().enumerate() {
+            assert_eq!(u64::from(event.sequence), (idx + 1) as u64);
+        }
+    }
+
+    assert_eq!(
+        backfill_page_spans.count(),
+        0,
+        "caught-up live listeners must not query Postgres during out-of-order commits"
+    );
+
+    Ok(())
+}

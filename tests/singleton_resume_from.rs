@@ -721,12 +721,13 @@ async fn caught_up_barrier_asks_once<L: Lane>() -> anyhow::Result<()> {
     let outbox = init_outbox(&pool).await?;
     let probe = LandingProbe::new();
     let last = land_five_and_stop::<L>(&pool, &outbox, &probe).await?;
+    let after_seed = probe.calls();
 
     let mut run = Run::<L>::register(&pool, &outbox, probe.handler::<L>(false)).await?;
     run.jobs.start_poll().await?;
     run.checkpoint_reaches(last).await?;
     // The run asks once at its start; let that happen before counting.
-    until(async || probe.calls() >= 1, "the run's own call").await?;
+    until(async || probe.calls() > after_seed, "the run's own call").await?;
     let before = probe.calls();
     run.subscription
         .await_caught_up(Duration::from_secs(20))

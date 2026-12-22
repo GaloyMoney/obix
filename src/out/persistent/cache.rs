@@ -6,12 +6,15 @@ use crate::error::ObixFault;
 // own generic machinery is written against `Laned` for the same reason.
 use es_entity::errlanes::Laned;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::Instrument;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use super::feeder::{self, CacheFeeder, CatchUpOutcome, FeederHandle, FeederReport};
@@ -22,7 +25,7 @@ use crate::{
     out::{
         event::*,
         gap_fill::GapFillRequest,
-        lane::{InsertOrder, LaneHandle},
+        lane::{InsertOrder, LaneHandle, Upstream},
         pg_notify::NotifyMessage,
     },
     sequence::EventSequence,
@@ -177,7 +180,326 @@ impl StallAction {
     }
 }
 
-/// Put one row into the cache and broadcast whatever run it completes.
+/// Serializes broadcast publication with listener subscription so
+/// [`LaneListener`](super::listener::LaneListener)'s gap-proof invariant holds
+/// on the insert lane:
+///
+/// - `head` advances (`Release`) strictly *after* every contiguous row through
+///   `head` has been sent on `sender`, so a live listener never observes an
+///   unbroadcast sequence as a gap and never triggers a frontier backfill.
+/// - [`subscribe`](Self::subscribe) snapshots `head` under the same lock as
+///   [`publish`](Self::publish), so a listener created concurrently with a
+///   batch either receives the batch on its receiver or sees `initial_head`
+///   already past it.
+struct BroadcastGate<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    sender: Mutex<broadcast::Sender<InsertTransport<P>>>,
+    head: Arc<AtomicU64>,
+}
+
+impl<P> std::fmt::Debug for BroadcastGate<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BroadcastGate")
+            .field("head", &self.head.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P> BroadcastGate<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    fn new(capacity: usize, initial_head: EventSequence) -> Self {
+        let (sender, _) = broadcast::channel(capacity);
+        Self {
+            sender: Mutex::new(sender),
+            head: Arc::new(AtomicU64::from(u64::from(initial_head))),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, broadcast::Sender<InsertTransport<P>>> {
+        match self.sender.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn subscribe(&self) -> (broadcast::Receiver<InsertTransport<P>>, u64) {
+        let guard = self.lock();
+        let receiver = guard.subscribe();
+        let initial_head = self.head.load(Ordering::Acquire);
+        (receiver, initial_head)
+    }
+
+    fn publish(&self, events: &mut Vec<InsertTransport<P>>, new_head: EventSequence) {
+        if events.is_empty() {
+            return;
+        }
+        let guard = self.lock();
+        for event in events.drain(..) {
+            let seq = event.sequence();
+            if guard.send(event).is_err() {
+                record_no_receivers(u64::from(seq));
+            }
+        }
+        self.head.store(u64::from(new_head), Ordering::Release);
+    }
+
+    fn head_counter(&self) -> Arc<AtomicU64> {
+        self.head.clone()
+    }
+}
+
+type PageKey = (EventSequence, usize);
+type PageOutcome<P> = Result<SharedPage<P>, ()>;
+
+struct SharedPage<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    /// Contiguous deliveries starting at `select_from.next()`.
+    deliveries: Arc<Vec<InsertTransport<P>>>,
+    /// Raw row count returned by the database query.
+    returned: usize,
+    /// True if the first sequence missing after this page resolved (or the
+    /// wakeup channel lagged) while the database read was in flight. Lets
+    /// waiters that joined a shared read after it started re-check without
+    /// parking on an already-resolved gap.
+    resolved_during_read: bool,
+}
+
+impl<P> Clone for SharedPage<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            deliveries: self.deliveries.clone(),
+            returned: self.returned,
+            resolved_during_read: self.resolved_during_read,
+        }
+    }
+}
+
+struct InFlightPage<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    result_rx: watch::Receiver<Option<PageOutcome<P>>>,
+    waiters: Arc<AtomicUsize>,
+}
+
+/// Coalesces concurrent backfill page reads for the same `(select_from, limit)`
+/// into one detached database query so `N` parallel listeners catching up from
+/// the same position share one query and one JSONB decode pass.
+struct BackfillPageCoalescer<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    in_flight: Arc<Mutex<HashMap<PageKey, InFlightPage<P>>>>,
+}
+
+impl<P> Clone for BackfillPageCoalescer<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            in_flight: self.in_flight.clone(),
+        }
+    }
+}
+
+struct RemoveInFlightOnDrop<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    in_flight: Arc<Mutex<HashMap<PageKey, InFlightPage<P>>>>,
+    key: PageKey,
+}
+
+impl<P> Drop for RemoveInFlightOnDrop<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        let mut map = match self.in_flight.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.remove(&self.key);
+    }
+}
+
+impl<P> BackfillPageCoalescer<P>
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    fn new() -> Self {
+        Self {
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<PageKey, InFlightPage<P>>> {
+        match self.in_flight.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    async fn load_page<Tables>(
+        &self,
+        pool: &sqlx::PgPool,
+        select_from: EventSequence,
+        page_size: usize,
+        resolved: &broadcast::Sender<EventSequence>,
+    ) -> PageOutcome<P>
+    where
+        Tables: crate::tables::MailboxTables,
+    {
+        let pool = pool.clone();
+        self.load_with(
+            (select_from, page_size),
+            resolved,
+            move |waiters| async move {
+                // One span per database page read — the only place this path's cost
+                // is observable. `rows` against `delivered` separates genuine
+                // catch-up from a read that advanced almost nothing, and `waiters`
+                // reports how many concurrent backfills shared this read.
+                let page_span = tracing::info_span!(
+                    "obix.persistent_cache.backfill_page",
+                    from_sequence = u64::from(select_from),
+                    limit = page_size,
+                    rows = tracing::field::Empty,
+                    delivered = tracing::field::Empty,
+                    waiters = tracing::field::Empty,
+                );
+                let events =
+                    match Tables::load_next_contiguous_page::<P>(&pool, select_from, page_size)
+                        .instrument(page_span.clone())
+                        .await
+                    {
+                        Ok(events) => events,
+                        Err(e) => {
+                            page_span.record("waiters", waiters.load(Ordering::Relaxed));
+                            record_backfill_failed(e, u64::from(select_from));
+                            return Err(());
+                        }
+                    };
+                let returned = events.len();
+                page_span.record("rows", returned);
+
+                // The read is cut at the first gap, so every returned row is
+                // deliverable. The ordering check enforces that contract against
+                // whatever a `MailboxTables` implementation hands back.
+                let mut expected = select_from;
+                let mut deliveries = Vec::with_capacity(returned);
+                for item in events {
+                    let delivery = InsertTransport::insert(PersistentDelivery::from(item));
+                    if delivery.sequence() != expected.next() {
+                        break;
+                    }
+                    expected = expected.next();
+                    deliveries.push(delivery);
+                }
+                page_span.record("delivered", deliveries.len());
+                page_span.record("waiters", waiters.load(Ordering::Relaxed));
+                Ok((deliveries, returned))
+            },
+        )
+        .await
+    }
+
+    async fn load_with<F, Fut>(
+        &self,
+        key: PageKey,
+        resolved: &broadcast::Sender<EventSequence>,
+        fetch: F,
+    ) -> PageOutcome<P>
+    where
+        F: FnOnce(Arc<AtomicUsize>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(Vec<InsertTransport<P>>, usize), ()>>
+            + Send
+            + 'static,
+    {
+        let mut rx = {
+            let mut map = self.lock();
+            if let Some(existing) = map.get(&key) {
+                existing.waiters.fetch_add(1, Ordering::Relaxed);
+                existing.result_rx.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                let waiters = Arc::new(AtomicUsize::new(1));
+                map.insert(
+                    key,
+                    InFlightPage {
+                        result_rx: rx.clone(),
+                        waiters: waiters.clone(),
+                    },
+                );
+                let in_flight = self.in_flight.clone();
+                let resolved = resolved.clone();
+                // Detached so cancelling the initiating waiter never aborts a
+                // shared page load still awaited by other listeners.
+                tokio::spawn(async move {
+                    let cleanup = RemoveInFlightOnDrop { in_flight, key };
+                    // Subscribe *before* the fetch begins so any resolution
+                    // landing while the query runs is visible even to waiters
+                    // that joined after the query started.
+                    let mut pre_read_wakeup = resolved.subscribe();
+                    let outcome = match fetch(waiters).await {
+                        Ok((deliveries, returned)) => {
+                            let end_sequence = deliveries
+                                .last()
+                                .map_or(key.0, |delivery| delivery.sequence());
+                            let next_needed = end_sequence.next();
+                            let mut resolved_during_read = false;
+                            loop {
+                                match pre_read_wakeup.try_recv() {
+                                    Ok(seq) if seq == next_needed => {
+                                        resolved_during_read = true;
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                        resolved_during_read = true;
+                                        break;
+                                    }
+                                    Err(broadcast::error::TryRecvError::Empty)
+                                    | Err(broadcast::error::TryRecvError::Closed) => break,
+                                }
+                            }
+                            Ok(SharedPage {
+                                deliveries: Arc::new(deliveries),
+                                returned,
+                                resolved_during_read,
+                            })
+                        }
+                        Err(()) => Err(()),
+                    };
+                    // Remove before waking waiters so an immediate retry starts
+                    // a fresh load rather than observing this completed entry.
+                    drop(cleanup);
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            }
+        };
+
+        match rx.wait_for(|outcome| outcome.is_some()).await {
+            Ok(guard) => guard.as_ref().expect("wait_for guarantees Some").clone(),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+/// Put one row into the cache and collect whatever contiguous run it completes.
 ///
 /// Every row the loop receives, from any source, passes through here. It never
 /// skips a row above the cursor on age (see the threshold below), and it never
@@ -185,13 +507,18 @@ impl StallAction {
 /// committed, advances the head, and is read back when the cursor arrives.
 /// `held_back_high` records the highest such row, so the loop knows committed
 /// rows exist that the cache does not hold.
+///
+/// Newly broadcast events and resolved sequence hints are appended to
+/// `broadcast_out` and `resolved_out` rather than emitted inline so the caller
+/// can publish the updated cache snapshot *before* broadcasting events or
+/// waking parked backfills (see [`publish_batch`]).
 #[allow(clippy::too_many_arguments)]
 fn insert_into_cache_and_maybe_broadcast<P>(
     cache: imbl::OrdMap<EventSequence, InsertTransport<P>>,
     event: InsertTransport<P>,
     highest_known_sequence: &AtomicU64,
-    persistent_event_sender: &broadcast::Sender<InsertTransport<P>>,
-    resolved: &broadcast::Sender<EventSequence>,
+    broadcast_out: &mut Vec<InsertTransport<P>>,
+    resolved_out: &mut Vec<EventSequence>,
     mut last_broadcast_sequence: EventSequence,
     cache_size: usize,
     forward_bound: u64,
@@ -206,12 +533,9 @@ where
     use std::ops::Bound;
 
     let sequence = event.sequence();
-    // The one place a parked backfill learns that its sequence resolved. A
-    // hint only (sequence numbers, never rows): the probe in
-    // `park_until_resolved` still decides.
-    if resolved.receiver_count() > 0 {
-        let _ = resolved.send(sequence);
-    }
+    // Every row entering the loop resolves its sequence for parked backfills,
+    // even if held back above `forward_bound` and not stored in the cache.
+    resolved_out.push(sequence);
     let highest_known = highest_known_sequence.load(Ordering::Relaxed);
 
     // Skip events that are too old to be useful, but never let the
@@ -249,12 +573,40 @@ where
             break;
         }
         last_broadcast_sequence = *seq;
-        if persistent_event_sender.send(evt.clone()).is_err() {
-            record_no_receivers(u64::from(*seq));
-        }
+        broadcast_out.push(evt.clone());
     }
 
     (cache, last_broadcast_sequence)
+}
+
+/// Publish a batch of cache insertions in strict visibility order:
+///
+/// 1. Expose the updated `imbl::OrdMap` to in-flight backfills via `live_cache_tx`
+///    (O(1) structural clone).
+/// 2. Broadcast newly contiguous rows and advance `broadcast_head` under
+///    [`BroadcastGate`].
+/// 3. Emit sequence resolution hints so any parked backfill woken by `resolved`
+///    already sees the new rows in `live_cache`.
+fn publish_batch<P>(
+    persistent_cache: &imbl::OrdMap<EventSequence, InsertTransport<P>>,
+    live_cache_tx: &watch::Sender<imbl::OrdMap<EventSequence, InsertTransport<P>>>,
+    broadcast: &BroadcastGate<P>,
+    resolved: &broadcast::Sender<EventSequence>,
+    broadcast_batch: &mut Vec<InsertTransport<P>>,
+    resolved_batch: &mut Vec<EventSequence>,
+    last_broadcast_sequence: EventSequence,
+) where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    live_cache_tx.send_replace(persistent_cache.clone());
+    broadcast.publish(broadcast_batch, last_broadcast_sequence);
+    if resolved.receiver_count() > 0 {
+        for sequence in resolved_batch.drain(..) {
+            let _ = resolved.send(sequence);
+        }
+    } else {
+        resolved_batch.clear();
+    }
 }
 
 /// Drop history — rows at or below the cursor — down to `low_water` once the
@@ -295,7 +647,7 @@ where
     P: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     highest_known_sequence: Arc<AtomicU64>,
-    persistent_event_sender: broadcast::Sender<InsertTransport<P>>,
+    broadcast: Arc<BroadcastGate<P>>,
     backfill_request_send: mpsc::UnboundedSender<(EventSequence, mpsc::Sender<InsertTransport<P>>)>,
     backfill_buffer_size: usize,
     cache_fill_sender: mpsc::Sender<InsertTransport<P>>,
@@ -311,12 +663,20 @@ where
     Tables: crate::tables::MailboxTables,
 {
     pub fn handle(&self) -> CacheHandle<P> {
+        let (receiver, initial_head) = self.broadcast.subscribe();
+        let broadcast_head = self.broadcast.head_counter();
         LaneHandle::new(
-            self.highest_known_sequence.clone(),
-            self.persistent_event_sender.subscribe(),
+            broadcast_head.clone(),
+            receiver,
             self.backfill_request_send.clone(),
             self.backfill_buffer_size,
         )
+        .with_initial_head(initial_head)
+        .with_live_tip(self.highest_known_sequence.clone())
+        .with_upstream(Upstream {
+            source_head: self.highest_known_sequence.clone(),
+            derived_through: broadcast_head,
+        })
     }
 
     /// The insert lane's head counter, shared, for a lane derived from it.
@@ -345,19 +705,18 @@ where
         // ever dropped.
         let (cache_fill_send, cache_fill_recv) =
             mpsc::channel::<InsertTransport<P>>(config.backfill_page_size.max(1));
-        let (persistent_event_sender, _) = broadcast::channel(config.event_buffer_size);
         // Wake-ups for parked backfills: sequence numbers only, never rows, so
         // a lagged receiver loses a hint (the probe backstops it), not data.
         let (resolved_tx, _) = broadcast::channel::<EventSequence>(1024);
 
-        let highest_known_sequence = Arc::new(AtomicU64::from(
-            Tables::highest_known_persistent_sequence(pool).await?,
+        let initial_sequence = Tables::highest_known_persistent_sequence(pool).await?;
+        let highest_known_sequence = Arc::new(AtomicU64::from(u64::from(initial_sequence)));
+        let broadcast = Arc::new(BroadcastGate::new(
+            config.event_buffer_size,
+            initial_sequence,
         ));
 
-        let window = ForwardWindow::new(
-            config.forward_window,
-            EventSequence::from(highest_known_sequence.load(Ordering::Relaxed)),
-        );
+        let window = ForwardWindow::new(config.forward_window, initial_sequence);
 
         let (feeder, feeder_handle, feeder_task) = feeder::spawn::<P, Tables>(
             pool.clone(),
@@ -370,7 +729,7 @@ where
         let cache_loop_handle = Self::spawn_cache_loop(
             pool,
             config,
-            persistent_event_sender.clone(),
+            broadcast.clone(),
             highest_known_sequence.clone(),
             window,
             resolved_tx,
@@ -385,8 +744,8 @@ where
 
         let ret = Self {
             highest_known_sequence,
+            broadcast,
             backfill_request_send: backfill_send,
-            persistent_event_sender,
             backfill_buffer_size: backfill_channel_capacity(
                 config.backfill_page_size,
                 config.backfill_read_ahead,
@@ -480,7 +839,8 @@ where
         pool: sqlx::PgPool,
         start_after: EventSequence,
         sender: mpsc::Sender<InsertTransport<P>>,
-        cache_snapshot: imbl::OrdMap<EventSequence, InsertTransport<P>>,
+        live_cache: watch::Receiver<imbl::OrdMap<EventSequence, InsertTransport<P>>>,
+        page_coalescer: BackfillPageCoalescer<P>,
         resolved: broadcast::Sender<EventSequence>,
         highest: EventSequence,
         page_size: usize,
@@ -492,8 +852,10 @@ where
         let mut current_sequence = start_after;
 
         while current_sequence < highest {
-            // Serve straight from the request-time cache snapshot while it
-            // holds the next contiguous run — no DB round trip.
+            // Serve straight from the latest cache snapshot while it holds the
+            // next contiguous run — no DB round trip. Refreshing each iteration
+            // lets a parked task consume rows that arrived while it waited.
+            let cache_snapshot = live_cache.borrow().clone();
             if cache_snapshot.contains_key(&current_sequence.next()) {
                 for (_, event) in
                     cache_snapshot.range((Bound::Excluded(current_sequence), Bound::Unbounded))
@@ -505,6 +867,9 @@ where
                         return;
                     }
                     current_sequence = event.sequence();
+                    if current_sequence >= highest {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -525,62 +890,52 @@ where
             let wakeup = resolved.subscribe();
 
             let select_from = current_sequence;
-            // One span per page read — the only place this path's cost is
-            // observable. `rows` against `delivered` separates genuine
-            // catch-up from a read that advanced almost nothing.
-            let page_span = tracing::info_span!(
-                "obix.persistent_cache.backfill_page",
-                from_sequence = u64::from(select_from),
-                limit = page_size,
-                rows = tracing::field::Empty,
-                delivered = tracing::field::Empty,
-            );
-            let events = match Tables::load_next_contiguous_page::<P>(&pool, select_from, page_size)
-                .instrument(page_span.clone())
+            let page = match page_coalescer
+                .load_page::<Tables>(&pool, select_from, page_size, &resolved)
                 .await
             {
-                Ok(events) => events,
-                Err(e) => {
-                    record_backfill_failed(e, u64::from(current_sequence));
+                Ok(page) => page,
+                Err(()) => {
                     tokio::time::sleep(Self::BACKFILL_RETRY_INTERVAL).await;
                     continue;
                 }
             };
-            let returned = events.len();
-            page_span.record("rows", returned);
 
-            // The read is cut at the first gap, so every returned row is
-            // deliverable. The ordering check enforces that contract against
-            // whatever a `MailboxTables` implementation hands back.
             let mut delivered = 0;
-            for item in events {
-                let delivery = InsertTransport::insert(PersistentDelivery::from(item));
+            for delivery in page.deliveries.iter() {
                 if delivery.sequence() != current_sequence.next() {
                     break;
                 }
-                if sender.send(delivery).await.is_err() {
+                if sender.send(delivery.clone()).await.is_err() {
                     return;
                 }
                 current_sequence = current_sequence.next();
                 delivered += 1;
-            }
-            page_span.record("delivered", delivered);
-            if delivered == returned && returned == page_size {
-                // Full contiguous page — more may follow immediately.
-                continue;
+                if current_sequence >= highest {
+                    break;
+                }
             }
             if current_sequence >= highest {
                 break;
             }
+            if delivered == page.returned && page.returned == page_size {
+                // Full contiguous page — more may follow immediately.
+                continue;
+            }
 
-            // Stalled on a gap at `current_sequence.next()`. Historical
-            // gaps (allocated before the cache loop started — e.g. rolled
-            // back with no process observing the frontier at the time) are
-            // reported to the GapFiller; young frontier gaps are not (the
-            // cache loop reports the cursor's stall, and this task never
-            // decides fills). Either way, park until the resolution lands
-            // on the cache-fill stream, then re-read.
-            let next_needed = u64::from(current_sequence.next());
+            let needed = current_sequence.next();
+            if page.resolved_during_read || live_cache.borrow().contains_key(&needed) {
+                continue;
+            }
+
+            // Stalled on a gap at `needed`. Historical gaps (allocated before
+            // the cache loop started — e.g. rolled back with no process
+            // observing the frontier at the time) are reported to the
+            // GapFiller; young frontier gaps are not (the cache loop reports
+            // the cursor's stall, and this task never decides fills). Either
+            // way, park until the resolution lands on the cache-fill stream,
+            // then re-check the live cache (or re-read if held back).
+            let next_needed = u64::from(needed);
             if next_needed <= init_head {
                 let fill_to = init_head.min(u64::from(select_from) + page_size as u64);
                 if next_needed <= fill_to {
@@ -599,15 +954,7 @@ where
                     }
                 }
             }
-            Self::park_until_resolved(&pool, wakeup, current_sequence.next()).await;
-        }
-
-        for (_, event) in
-            cache_snapshot.range((Bound::Excluded(current_sequence), Bound::Unbounded))
-        {
-            if sender.send(event.clone()).await.is_err() {
-                return;
-            }
+            Self::park_until_resolved(&pool, wakeup, needed).await;
         }
     }
 
@@ -688,7 +1035,7 @@ where
     async fn spawn_cache_loop(
         pool: &sqlx::PgPool,
         config: &MailboxConfig,
-        persistent_event_sender: broadcast::Sender<InsertTransport<P>>,
+        broadcast: Arc<BroadcastGate<P>>,
         highest_known_sequence: Arc<AtomicU64>,
         window: ForwardWindow<P>,
         resolved: broadcast::Sender<EventSequence>,
@@ -717,6 +1064,10 @@ where
         let handle = spawn_supervised("obix::persistent_cache_loop", async move {
             let mut persistent_cache: imbl::OrdMap<EventSequence, InsertTransport<P>> =
                 imbl::OrdMap::new();
+            let (live_cache_tx, _) = watch::channel(persistent_cache.clone());
+            let page_coalescer = BackfillPageCoalescer::<P>::new();
+            let mut broadcast_batch: Vec<InsertTransport<P>> = Vec::new();
+            let mut resolved_batch: Vec<EventSequence> = Vec::new();
             let mut last_broadcast_sequence = initial_sequence;
             let mut stall = StallTracker::default();
             // Bound for backfill's historical classification: every
@@ -742,16 +1093,18 @@ where
                     result = backfill_request.recv() => {
                         match result {
                             Some((start_after, sender)) => {
-                                let cache_snapshot = persistent_cache.clone();
-                                let highest = EventSequence::from(
-                                    highest_known_sequence.load(Ordering::Relaxed)
-                                );
+                                // Only sequences up to `last_broadcast_sequence`
+                                // have been broadcast (or existed before boot);
+                                // anything above will arrive on the live
+                                // broadcast stream once contiguous.
+                                let highest = last_broadcast_sequence;
 
                                 tokio::spawn(Self::handle_backfill_request(
                                     pool.clone(),
                                     start_after,
                                     sender,
-                                    cache_snapshot,
+                                    live_cache_tx.subscribe(),
+                                    page_coalescer.clone(),
                                     resolved.clone(),
                                     highest,
                                     backfill_page_size,
@@ -800,8 +1153,8 @@ where
                                         persistent_cache,
                                         event,
                                         &highest_known_sequence,
-                                        &persistent_event_sender,
-                                        &resolved,
+                                        &mut broadcast_batch,
+                                        &mut resolved_batch,
                                         last_broadcast_sequence,
                                         cache_size,
                                         forward_bound,
@@ -814,14 +1167,24 @@ where
                                             persistent_cache,
                                             event,
                                             &highest_known_sequence,
-                                            &persistent_event_sender,
-                                            &resolved,
+                                            &mut broadcast_batch,
+                                            &mut resolved_batch,
                                             last_broadcast_sequence,
                                             cache_size,
                                             forward_bound,
                                             &mut notified_high,
                                         );
                                 }
+
+                                publish_batch(
+                                    &persistent_cache,
+                                    &live_cache_tx,
+                                    &broadcast,
+                                    &resolved,
+                                    &mut broadcast_batch,
+                                    &mut resolved_batch,
+                                    last_broadcast_sequence,
+                                );
 
                                 if highest_known_sequence.load(Ordering::Relaxed)
                                     > watermark_before
@@ -1052,14 +1415,23 @@ where
                                 persistent_cache,
                                 row,
                                 &highest_known_sequence,
-                                &persistent_event_sender,
-                                &resolved,
+                                &mut broadcast_batch,
+                                &mut resolved_batch,
                                 last_broadcast_sequence,
                                 cache_size,
                                 forward_bound,
                                 &mut notified_high,
                             );
                     }
+                    publish_batch(
+                        &persistent_cache,
+                        &live_cache_tx,
+                        &broadcast,
+                        &resolved,
+                        &mut broadcast_batch,
+                        &mut resolved_batch,
+                        last_broadcast_sequence,
+                    );
                     last_progress_at = tokio::time::Instant::now();
                 }
 
@@ -1113,12 +1485,16 @@ where
                     }
                 }
 
+                let len_before_trim = persistent_cache.len();
                 persistent_cache = trim_history(
                     persistent_cache,
                     last_broadcast_sequence,
                     high_water,
                     low_water,
                 );
+                if persistent_cache.len() != len_before_trim {
+                    live_cache_tx.send_replace(persistent_cache.clone());
+                }
             }
         });
         Ok(OwnedTaskHandle::new(handle))
@@ -1499,25 +1875,40 @@ mod tests {
     #[test]
     fn a_row_far_above_the_cursor_is_not_held_but_still_counts() {
         let head = AtomicU64::new(10);
-        let (events, mut event_rx) = broadcast::channel(16);
+        let broadcast = BroadcastGate::new(16, seq(10));
+        let (mut event_rx, _) = broadcast.subscribe();
         let (resolved, mut hints) = broadcast::channel(16);
+        let (live_cache_tx, live_cache_rx) = watch::channel(imbl::OrdMap::new());
         let mut held_back_high = seq(10);
+        let mut broadcast_batch = Vec::new();
+        let mut resolved_batch = Vec::new();
 
         let (cache, cursor) = insert_into_cache_and_maybe_broadcast(
             imbl::OrdMap::new(),
             delivery(500),
             &head,
-            &events,
-            &resolved,
+            &mut broadcast_batch,
+            &mut resolved_batch,
             seq(10),
             1_000,
             100,
             &mut held_back_high,
         );
+        publish_batch(
+            &cache,
+            &live_cache_tx,
+            &broadcast,
+            &resolved,
+            &mut broadcast_batch,
+            &mut resolved_batch,
+            cursor,
+        );
 
         assert!(cache.is_empty());
+        assert!(live_cache_rx.borrow().is_empty());
         assert_eq!(cursor, seq(10));
         assert_eq!(head.load(Ordering::Relaxed), 500);
+        assert_eq!(broadcast.head_counter().load(Ordering::Acquire), 10);
         assert_eq!(held_back_high, seq(500));
         assert_eq!(hints.try_recv().expect("hint emitted"), seq(500));
         assert!(event_rx.try_recv().is_err(), "nothing broadcast");
@@ -1528,39 +1919,386 @@ mod tests {
     #[test]
     fn rows_within_the_forward_bound_are_held_and_broadcast_in_order() {
         let head = AtomicU64::new(10);
-        let (events, mut event_rx) = broadcast::channel(16);
-        let (resolved, _hints) = broadcast::channel(16);
+        let broadcast = BroadcastGate::new(16, seq(10));
+        let (mut event_rx, _) = broadcast.subscribe();
+        let (resolved, mut hints) = broadcast::channel(16);
+        let (live_cache_tx, live_cache_rx) = watch::channel(imbl::OrdMap::new());
         let mut held_back_high = seq(10);
+        let mut broadcast_batch = Vec::new();
+        let mut resolved_batch = Vec::new();
 
         let (cache, cursor) = insert_into_cache_and_maybe_broadcast(
             imbl::OrdMap::new(),
             delivery(110),
             &head,
-            &events,
-            &resolved,
+            &mut broadcast_batch,
+            &mut resolved_batch,
             seq(10),
             1_000,
             100,
             &mut held_back_high,
         );
+        publish_batch(
+            &cache,
+            &live_cache_tx,
+            &broadcast,
+            &resolved,
+            &mut broadcast_batch,
+            &mut resolved_batch,
+            cursor,
+        );
         assert_eq!(cache.len(), 1);
+        assert!(live_cache_rx.borrow().contains_key(&seq(110)));
         assert_eq!(cursor, seq(10));
+        assert_eq!(broadcast.head_counter().load(Ordering::Acquire), 10);
         assert_eq!(held_back_high, seq(10));
+        assert_eq!(hints.try_recv().expect("hint emitted"), seq(110));
 
         let (cache, cursor) = insert_into_cache_and_maybe_broadcast(
             cache,
             delivery(11),
             &head,
-            &events,
-            &resolved,
+            &mut broadcast_batch,
+            &mut resolved_batch,
             cursor,
             1_000,
             100,
             &mut held_back_high,
         );
+        publish_batch(
+            &cache,
+            &live_cache_tx,
+            &broadcast,
+            &resolved,
+            &mut broadcast_batch,
+            &mut resolved_batch,
+            cursor,
+        );
         assert_eq!(cache.len(), 2);
+        assert!(live_cache_rx.borrow().contains_key(&seq(11)));
         assert_eq!(cursor, seq(11));
+        assert_eq!(broadcast.head_counter().load(Ordering::Acquire), 11);
         assert_eq!(event_rx.try_recv().expect("broadcast").sequence(), seq(11));
+        assert_eq!(hints.try_recv().expect("hint emitted"), seq(11));
+    }
+
+    /// `publish_batch` exposes new rows in `live_cache` before emitting
+    /// `resolved` hints so a woken backfill task reads straight from memory.
+    #[tokio::test]
+    async fn publish_batch_updates_live_cache_before_emitting_resolved_hints() {
+        let head = AtomicU64::new(10);
+        let broadcast = BroadcastGate::new(16, seq(10));
+        let (resolved, mut hints) = broadcast::channel(16);
+        let (live_cache_tx, live_cache_rx) = watch::channel(imbl::OrdMap::new());
+        let mut held_back_high = seq(10);
+        let mut broadcast_batch = Vec::new();
+        let mut resolved_batch = Vec::new();
+
+        let waiter = tokio::spawn(async move {
+            let hinted = hints.recv().await.expect("hint");
+            assert_eq!(hinted, seq(11));
+            assert!(
+                live_cache_rx.borrow().contains_key(&seq(11)),
+                "live_cache must already contain seq 11 when resolved hint arrives"
+            );
+        });
+        tokio::task::yield_now().await;
+
+        let (cache, cursor) = insert_into_cache_and_maybe_broadcast(
+            imbl::OrdMap::new(),
+            delivery(11),
+            &head,
+            &mut broadcast_batch,
+            &mut resolved_batch,
+            seq(10),
+            1_000,
+            100,
+            &mut held_back_high,
+        );
+        publish_batch(
+            &cache,
+            &live_cache_tx,
+            &broadcast,
+            &resolved,
+            &mut broadcast_batch,
+            &mut resolved_batch,
+            cursor,
+        );
+
+        waiter.await.expect("waiter completed");
+    }
+
+    /// Advancing `highest_known_sequence` ahead of `broadcast_head` (e.g. a
+    /// local commit still in `ForwardWindow` or an out-of-order commit gap)
+    /// must not trigger a backfill on a caught-up insert-lane listener, while
+    /// `backlog()` still counts the pending sequences.
+    #[tokio::test]
+    async fn unbroadcast_highest_known_does_not_trigger_backfill_and_counts_in_backlog() {
+        use futures::StreamExt;
+
+        let highest_known = Arc::new(AtomicU64::new(10));
+        let broadcast = Arc::new(BroadcastGate::<()>::new(16, seq(10)));
+        let (backfill_tx, mut backfill_rx) = mpsc::unbounded_channel();
+
+        let (receiver, initial_head) = broadcast.subscribe();
+        let broadcast_head = broadcast.head_counter();
+        let handle = LaneHandle::new(broadcast_head.clone(), receiver, backfill_tx, 16)
+            .with_initial_head(initial_head)
+            .with_live_tip(highest_known.clone())
+            .with_upstream(Upstream {
+                source_head: highest_known.clone(),
+                derived_through: broadcast_head,
+            });
+        let mut listener =
+            super::super::listener::PersistentOutboxListener::new(handle, Some(seq(10)), 16);
+
+        // Simulate local commit at 12 (with 11 still uncommitted): highest_known
+        // advances to 12 while broadcast_head stays at 10.
+        highest_known.store(12, Ordering::Release);
+        assert_eq!(listener.backlog(), 2);
+
+        let poll =
+            tokio::time::timeout(std::time::Duration::from_millis(25), listener.next()).await;
+        assert!(
+            poll.is_err(),
+            "listener should wait for broadcast, not yield"
+        );
+        assert!(
+            backfill_rx.try_recv().is_err(),
+            "unbroadcast sequences must not trigger a backfill request"
+        );
+
+        // Once 11 and 12 are broadcast, the listener delivers both directly
+        // with zero backfills.
+        let mut batch = vec![delivery(11), delivery(12)];
+        broadcast.publish(&mut batch, seq(12));
+
+        let first = listener.next().await.expect("11").expect("ok");
+        let second = listener.next().await.expect("12").expect("ok");
+        assert_eq!(first.sequence, seq(11));
+        assert_eq!(second.sequence, seq(12));
+        assert_eq!(listener.backlog(), 0);
+        assert!(backfill_rx.try_recv().is_err());
+    }
+
+    /// A tip listener (`start_after = None`) starts at `highest_known_sequence`
+    /// even when `broadcast_head` lags behind it, skips pre-existing unbroadcast
+    /// rows without requesting a backfill, and delivers the next row after it.
+    #[tokio::test]
+    async fn tip_listener_starts_at_live_tip_without_backfill() {
+        use futures::StreamExt;
+
+        let highest_known = Arc::new(AtomicU64::new(15));
+        let broadcast = Arc::new(BroadcastGate::<()>::new(32, seq(10)));
+        let (backfill_tx, mut backfill_rx) = mpsc::unbounded_channel();
+
+        let (receiver, initial_head) = broadcast.subscribe();
+        let broadcast_head = broadcast.head_counter();
+        let handle = LaneHandle::new(broadcast_head.clone(), receiver, backfill_tx, 16)
+            .with_initial_head(initial_head)
+            .with_live_tip(highest_known.clone())
+            .with_upstream(Upstream {
+                source_head: highest_known.clone(),
+                derived_through: broadcast_head,
+            });
+        let mut listener = super::super::listener::PersistentOutboxListener::new(handle, None, 16);
+
+        let mut pre_existing: Vec<_> = (11..=15).map(delivery).collect();
+        broadcast.publish(&mut pre_existing, seq(15));
+        highest_known.store(16, Ordering::Release);
+        let mut next_event = vec![delivery(16)];
+        broadcast.publish(&mut next_event, seq(16));
+
+        let first = listener.next().await.expect("16").expect("ok");
+        assert_eq!(first.sequence, seq(16));
+        assert!(backfill_rx.try_recv().is_err());
+    }
+
+    /// Concurrent backfill readers for the same `(from_sequence, limit)` share
+    /// one underlying fetch and receive the same page.
+    #[tokio::test]
+    async fn coalescer_deduplicates_concurrent_loads_for_same_key() {
+        let coalescer = BackfillPageCoalescer::<()>::new();
+        let (resolved, _) = broadcast::channel(16);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed_waiters = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let c = coalescer.clone();
+            let r = resolved.clone();
+            let calls = calls.clone();
+            let observed_waiters = observed_waiters.clone();
+            let gate = gate.clone();
+            handles.push(tokio::spawn(async move {
+                c.load_with((seq(100), 50), &r, move |waiters| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    gate.notified().await;
+                    observed_waiters.store(waiters.load(Ordering::Relaxed), Ordering::SeqCst);
+                    Ok((vec![delivery(101), delivery(102)], 2))
+                })
+                .await
+            }));
+        }
+
+        // Let all 5 waiters register before releasing the single fetch.
+        while coalescer
+            .lock()
+            .get(&(seq(100), 50))
+            .is_none_or(|entry| entry.waiters.load(Ordering::Relaxed) < 5)
+        {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_one();
+
+        for handle in handles {
+            let page = handle.await.expect("join").expect("page");
+            assert_eq!(page.returned, 2);
+            assert_eq!(page.deliveries.len(), 2);
+            assert_eq!(page.deliveries[0].sequence(), seq(101));
+            assert_eq!(page.deliveries[1].sequence(), seq(102));
+            assert!(!page.resolved_during_read);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observed_waiters.load(Ordering::SeqCst), 5);
+        assert!(
+            coalescer.lock().is_empty(),
+            "in-flight map must be cleaned up"
+        );
+    }
+
+    /// Dropping the initiating waiter must not cancel an in-flight shared load
+    /// awaited by another listener.
+    #[tokio::test]
+    async fn coalescer_survives_leader_cancellation() {
+        let coalescer = BackfillPageCoalescer::<()>::new();
+        let (resolved, _) = broadcast::channel(16);
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let leader = {
+            let c = coalescer.clone();
+            let r = resolved.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                c.load_with((seq(10), 100), &r, move |_| async move {
+                    gate.notified().await;
+                    Ok((vec![delivery(11)], 1))
+                })
+                .await
+            })
+        };
+
+        while coalescer.lock().get(&(seq(10), 100)).is_none() {
+            tokio::task::yield_now().await;
+        }
+
+        let follower = {
+            let c = coalescer.clone();
+            let r = resolved.clone();
+            tokio::spawn(async move {
+                c.load_with((seq(10), 100), &r, |_| async move {
+                    panic!("follower must share leader's fetch")
+                })
+                .await
+            })
+        };
+
+        while coalescer
+            .lock()
+            .get(&(seq(10), 100))
+            .is_none_or(|entry| entry.waiters.load(Ordering::Relaxed) < 2)
+        {
+            tokio::task::yield_now().await;
+        }
+
+        leader.abort();
+        let _ = leader.await;
+        gate.notify_one();
+
+        let page = follower.await.expect("join").expect("page");
+        assert_eq!(page.deliveries.len(), 1);
+        assert_eq!(page.deliveries[0].sequence(), seq(11));
+        assert!(coalescer.lock().is_empty());
+    }
+
+    /// A resolution hint arriving while a shared fetch is in flight sets
+    /// `resolved_during_read` even for a waiter that joined after the hint was
+    /// emitted, preventing a lost wakeup.
+    #[tokio::test]
+    async fn coalescer_propagates_resolved_during_read_to_late_joiners() {
+        let coalescer = BackfillPageCoalescer::<()>::new();
+        let (resolved, _) = broadcast::channel(16);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+
+        let leader = {
+            let c = coalescer.clone();
+            let r = resolved.clone();
+            let started = started.clone();
+            let finish = finish.clone();
+            tokio::spawn(async move {
+                c.load_with((seq(20), 100), &r, move |_| async move {
+                    started.notify_one();
+                    finish.notified().await;
+                    // Returns partial page 21..=22; gap is at 23.
+                    Ok((vec![delivery(21), delivery(22)], 2))
+                })
+                .await
+            })
+        };
+
+        started.notified().await;
+        // 23 resolves while the DB read is in flight, *before* the follower joins.
+        let _ = resolved.send(seq(23));
+
+        let follower = {
+            let c = coalescer.clone();
+            let r = resolved.clone();
+            tokio::spawn(async move {
+                c.load_with((seq(20), 100), &r, |_| async move {
+                    panic!("follower must share leader's fetch")
+                })
+                .await
+            })
+        };
+
+        while coalescer
+            .lock()
+            .get(&(seq(20), 100))
+            .is_none_or(|entry| entry.waiters.load(Ordering::Relaxed) < 2)
+        {
+            tokio::task::yield_now().await;
+        }
+        finish.notify_one();
+
+        let leader_page = leader.await.expect("leader").expect("page");
+        let follower_page = follower.await.expect("follower").expect("page");
+        assert!(leader_page.resolved_during_read);
+        assert!(follower_page.resolved_during_read);
+    }
+
+    /// Failed or panicked fetches clean up the in-flight map so the next
+    /// attempt executes a fresh load.
+    #[tokio::test]
+    async fn coalescer_cleans_up_after_error_and_allows_retry() {
+        let coalescer = BackfillPageCoalescer::<()>::new();
+        let (resolved, _) = broadcast::channel(16);
+
+        let first = coalescer
+            .load_with((seq(50), 10), &resolved, |_| async { Err(()) })
+            .await;
+        assert!(first.is_err());
+        assert!(coalescer.lock().is_empty());
+
+        let second = coalescer
+            .load_with((seq(50), 10), &resolved, |_| async {
+                Ok((vec![delivery(51)], 1))
+            })
+            .await
+            .expect("retry succeeds");
+        assert_eq!(second.deliveries.len(), 1);
+        assert_eq!(second.deliveries[0].sequence(), seq(51));
     }
 
     /// A trim never evicts a key above the cursor, even when the forward rows

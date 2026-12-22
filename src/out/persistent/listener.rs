@@ -46,8 +46,8 @@ where
         start_after: impl Into<Option<L::Position>>,
         buffer: usize,
     ) -> Self {
-        let latest_known = handle.head();
-        let start_after = start_after.into().unwrap_or(latest_known);
+        let latest_known = handle.initial_head();
+        let start_after = start_after.into().unwrap_or_else(|| handle.live_tip());
         Self {
             last_returned: start_after,
             latest_known,
