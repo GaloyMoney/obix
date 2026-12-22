@@ -354,6 +354,16 @@ where
     P: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     head: Arc<AtomicU64>,
+    /// Snapshot of `head` taken atomically with `receiver` subscription when
+    /// provided, so a listener created concurrently with a broadcast cannot
+    /// miss the event between `subscribe()` and its first `head()` read.
+    initial_head: Option<u64>,
+    /// Optional live-tip counter in `L::Position` units, used as the default
+    /// starting cursor when a listener is constructed with `start_after = None`.
+    /// On the insert lane this is `highest_known_sequence` while `head` tracks
+    /// the published broadcast cursor (`broadcast_head`) so `LaneListener`'s
+    /// gap-proof invariant holds.
+    live_tip: Option<Arc<AtomicU64>>,
     receiver: Option<broadcast::Receiver<Transport<L, P>>>,
     backfill_request: BackfillRequests<L, P>,
     backfill_buffer_size: usize,
@@ -376,8 +386,8 @@ impl Upstream {
     /// allocated but uncommitted sequences and rolled-back holes.
     fn pending(&self) -> u64 {
         self.source_head
-            .load(atomic::Ordering::Relaxed)
-            .saturating_sub(self.derived_through.load(atomic::Ordering::Relaxed))
+            .load(atomic::Ordering::Acquire)
+            .saturating_sub(self.derived_through.load(atomic::Ordering::Acquire))
     }
 }
 
@@ -398,11 +408,25 @@ where
     ) -> Self {
         Self {
             head,
+            initial_head: None,
+            live_tip: None,
             receiver: Some(receiver),
             backfill_request,
             backfill_buffer_size,
             upstream: None,
         }
+    }
+
+    /// Attach a `head` snapshot taken atomically with `receiver` subscription.
+    pub(crate) fn with_initial_head(mut self, head: u64) -> Self {
+        self.initial_head = Some(head);
+        self
+    }
+
+    /// Attach the live-tip counter for `start_after = None` listeners.
+    pub(crate) fn with_live_tip(mut self, tip: Arc<AtomicU64>) -> Self {
+        self.live_tip = Some(tip);
+        self
     }
 
     /// Attach the source this lane is derived from; see [`Upstream`].
@@ -411,9 +435,26 @@ where
         self
     }
 
-    /// The highest position this source has handed out.
+    /// The highest position this source has published to its broadcast channel
+    /// (or known pre-existing at startup).
     pub(crate) fn head(&self) -> L::Position {
-        L::position_from_u64(self.head.load(atomic::Ordering::Relaxed))
+        L::position_from_u64(self.head.load(atomic::Ordering::Acquire))
+    }
+
+    /// The `head` observed at handle creation.
+    pub(crate) fn initial_head(&self) -> L::Position {
+        self.initial_head
+            .map(L::position_from_u64)
+            .unwrap_or_else(|| self.head())
+    }
+
+    /// Default starting cursor when a listener starts at the tip
+    /// (`start_after = None`).
+    pub(crate) fn live_tip(&self) -> L::Position {
+        self.live_tip
+            .as_ref()
+            .map(|tip| L::position_from_u64(tip.load(atomic::Ordering::Acquire)))
+            .unwrap_or_else(|| self.head())
     }
 
     /// Events known to exist upstream that this lane has not positioned yet:
