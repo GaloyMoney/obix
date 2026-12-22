@@ -20,10 +20,10 @@ use serde_json::{
     value::RawValue,
 };
 use sqlx::{
-    Encode, Postgres, Type,
+    Decode, Encode, Postgres, Type,
     encode::IsNull,
     error::BoxDynError,
-    postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo},
+    postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgValueFormat, PgValueRef},
     types::Json,
 };
 
@@ -79,10 +79,23 @@ pub fn serialize_raw_payload<T: Serialize + ?Sized>(
     RawValue::from_string(json)
 }
 
-/// Serialized payload JSON, bound to Postgres as `jsonb` (or `jsonb[]`)
-/// without re-parsing it. Only [`serialize_payload`] builds one.
+/// Raw payload JSON bytes, bound to and read from Postgres as `jsonb` (or
+/// `jsonb[]`) without building an intermediate [`serde_json::Value`] tree.
+/// Writes go through [`serialize_payload`]; reads copy the wire bytes straight
+/// out of the `PgValueRef` so the caller can deserialize directly into `P`.
 #[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PayloadJson(Vec<u8>);
+
+impl PayloadJson {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
 
 impl Type<Postgres> for PayloadJson {
     fn type_info() -> PgTypeInfo {
@@ -112,6 +125,24 @@ impl Encode<'_, Postgres> for PayloadJson {
         buf.push(1);
         buf.extend_from_slice(&self.0);
         Ok(IsNull::No)
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for PayloadJson {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        let bytes = match value.format() {
+            PgValueFormat::Binary => {
+                let buf = value.as_bytes()?;
+                if buf.first() != Some(&1) {
+                    return Err(
+                        format!("unsupported JSONB format version: {:?}", buf.first()).into(),
+                    );
+                }
+                &buf[1..]
+            }
+            PgValueFormat::Text => value.as_bytes()?,
+        };
+        Ok(Self(bytes.to_vec()))
     }
 }
 
@@ -241,5 +272,7 @@ mod tests {
         let is_null = json.encode_by_ref(&mut buf).unwrap();
         assert!(matches!(is_null, IsNull::No));
         assert_eq!(&buf[..], b"\x01{\"a\":1}");
+        assert_eq!(json.as_bytes(), b"{\"a\":1}");
+        assert_eq!(PayloadJson::from_bytes(b"{\"a\":1}".to_vec()), json);
     }
 }

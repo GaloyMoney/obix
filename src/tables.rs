@@ -8,6 +8,7 @@ use crate::{
         DecodeFailure, EphemeralEventType, EphemeralOutboxEvent, OutboxEventId,
         PersistentOutboxEvent, UndecodableEventError,
     },
+    payload_json::PayloadJson,
     sequence::*,
 };
 
@@ -73,6 +74,79 @@ where
         recorded_at,
         commit_group,
     })
+}
+
+/// Like [`decode_persistent_event`], but deserializes `P` straight from the
+/// stored `jsonb` bytes in a single pass instead of building an intermediate
+/// [`serde_json::Value`] tree on every row. `serde_json::Value` is only
+/// materialized on the cold [`UndecodableEventError`] path.
+#[doc(hidden)]
+#[allow(clippy::result_large_err)]
+pub fn decode_persistent_event_raw<P>(
+    id: OutboxEventId,
+    sequence: u64,
+    recorded_at: chrono::DateTime<chrono::Utc>,
+    tracing_context: Option<es_entity::context::TracingContext>,
+    event_context: Option<serde_json::Value>,
+    payload: Option<PayloadJson>,
+    commit_group: CommitGroupId,
+) -> Result<PersistentOutboxEvent<P>, UndecodableEventError>
+where
+    P: Serialize + DeserializeOwned + Send,
+{
+    let sequence = EventSequence::from(sequence);
+    let payload = match payload {
+        None => None,
+        Some(raw) => match serde_json::from_slice::<P>(raw.as_bytes()) {
+            Ok(payload) => Some(payload),
+            Err(error) => {
+                record_persistent_payload_undecodable(&error, u64::from(sequence));
+                let raw = serde_json::from_slice::<serde_json::Value>(raw.as_bytes())
+                    .unwrap_or(serde_json::Value::Null);
+                return Err(UndecodableEventError {
+                    id,
+                    sequence,
+                    recorded_at,
+                    failure: DecodeFailure {
+                        error: error.to_string(),
+                        raw,
+                    },
+                    commit_group,
+                });
+            }
+        },
+    };
+    Ok(PersistentOutboxEvent {
+        id,
+        sequence,
+        payload,
+        tracing_context,
+        event_context,
+        recorded_at,
+        commit_group,
+    })
+}
+
+/// Decode a stored `tracing_context` `jsonb` column directly into
+/// [`TracingContext`](es_entity::context::TracingContext) without an
+/// intermediate [`serde_json::Value`] allocation. SQL `NULL` and JSON `null`
+/// both map to `None`; malformed payloads are logged and dropped.
+#[doc(hidden)]
+pub fn decode_tracing_context_raw(
+    raw: Option<PayloadJson>,
+) -> Option<es_entity::context::TracingContext> {
+    let raw = raw?;
+    let bytes = raw.as_bytes().trim_ascii();
+    if bytes == b"null" {
+        return None;
+    }
+    match serde_json::from_slice(bytes) {
+        Ok(context) => Some(context),
+        Err(error) => {
+            record_tracing_context_undecodable(&error);
+            None
+        }
+    }
 }
 
 #[tracing::instrument(
@@ -668,4 +742,89 @@ pub struct SubscriptionRow {
     pub instance_config: serde_json::Value,
     pub start_after: EventSequence,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum SampleEvent {
+        Ping { n: u64 },
+    }
+
+    #[test]
+    fn decode_persistent_event_raw_handles_ok_placeholder_and_poison() {
+        let id = OutboxEventId::new();
+        let now = chrono::Utc::now();
+        let cg = CommitGroupId::from(7);
+
+        let ok = decode_persistent_event_raw::<SampleEvent>(
+            id,
+            1,
+            now,
+            None,
+            None,
+            Some(PayloadJson::from_bytes(
+                br#"{"type":"ping","n":42}"#.to_vec(),
+            )),
+            cg,
+        )
+        .expect("valid payload decodes");
+        assert_eq!(ok.payload, Some(SampleEvent::Ping { n: 42 }));
+        assert_eq!(ok.sequence, EventSequence::from(1));
+        assert_eq!(ok.commit_group, cg);
+
+        let placeholder =
+            decode_persistent_event_raw::<SampleEvent>(id, 2, now, None, None, None, cg)
+                .expect("placeholder decodes as None");
+        assert_eq!(placeholder.payload, None);
+
+        let poison_bytes = br#"{"type":"future_variant","x":9}"#;
+        let err = decode_persistent_event_raw::<SampleEvent>(
+            id,
+            3,
+            now,
+            None,
+            None,
+            Some(PayloadJson::from_bytes(poison_bytes.to_vec())),
+            cg,
+        )
+        .expect_err("unknown variant yields UndecodableEventError");
+        assert_eq!(
+            err.failure.raw,
+            serde_json::json!({"type": "future_variant", "x": 9})
+        );
+        assert!(!err.failure.error.is_empty());
+
+        let corrupt = decode_persistent_event_raw::<SampleEvent>(
+            id,
+            4,
+            now,
+            None,
+            None,
+            Some(PayloadJson::from_bytes(b"{not-json".to_vec())),
+            cg,
+        )
+        .expect_err("corrupt bytes must never panic");
+        assert_eq!(corrupt.failure.raw, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn decode_tracing_context_raw_handles_null_and_malformed() {
+        assert!(decode_tracing_context_raw(None).is_none());
+        assert!(
+            decode_tracing_context_raw(Some(PayloadJson::from_bytes(b"null".to_vec()))).is_none()
+        );
+        assert!(
+            decode_tracing_context_raw(Some(PayloadJson::from_bytes(b" null ".to_vec()))).is_none()
+        );
+        assert!(
+            decode_tracing_context_raw(Some(PayloadJson::from_bytes(b"{\"bad\":true}".to_vec())))
+                .is_none()
+        );
+    }
 }
