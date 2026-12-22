@@ -28,7 +28,10 @@ use libfuzzer_sys::fuzz_target;
 
 use chrono::Utc;
 use obix::out::OutboxEventId;
-use obix::{CommitGroupId, EventSequence, UndecodableEventError, decode_persistent_event};
+use obix::{
+    CommitGroupId, EventSequence, PayloadJson, UndecodableEventError, decode_persistent_event,
+    decode_persistent_event_raw,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -115,5 +118,35 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(err_ts, recorded_at);
             assert_eq!(err_cg, commit_group);
         }
+    }
+
+    // Raw-bytes path must agree with the Value path on every valid JSON input
+    // (and must never panic on arbitrary bytes).
+    let raw_payload = if must_be_ok_with_none {
+        None
+    } else {
+        Some(PayloadJson::from_bytes(data.to_vec()))
+    };
+    let raw_result = decode_persistent_event_raw::<FuzzPayload>(
+        id,
+        sequence,
+        recorded_at,
+        None,
+        None,
+        raw_payload,
+        commit_group,
+    );
+    match (&payload, raw_result) {
+        (None, Ok(event)) => assert!(event.payload.is_none()),
+        (Some(val), Ok(event)) => {
+            let direct = FuzzPayload::deserialize(val)
+                .expect("decode_persistent_event_raw Ok'd a value serde_json rejects");
+            assert_eq!(event.payload.as_ref().unwrap(), &direct);
+        }
+        (Some(val), Err(UndecodableEventError { failure, .. })) => {
+            assert_eq!(&failure.raw, val);
+            assert!(!failure.error.is_empty());
+        }
+        (None, Err(_)) => panic!("None payload was reported undecodable by raw path"),
     }
 });

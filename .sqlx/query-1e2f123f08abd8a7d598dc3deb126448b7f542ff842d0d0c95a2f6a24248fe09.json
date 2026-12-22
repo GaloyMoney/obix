@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT id, sequence,\n                   payload AS \"payload?: obix::PayloadJson\",\n                   tracing_context AS \"tracing_context?: obix::PayloadJson\",\n                   event_context, recorded_at, commit_xid\n            FROM persistent_outbox_events\n            WHERE sequence > $1\n              AND sequence <= $2\n            ORDER BY sequence ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "payload?: obix::PayloadJson",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "tracing_context?: obix::PayloadJson",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "tracing_context"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "event_context",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "event_context"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "recorded_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "recorded_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "commit_xid",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "commit_xid"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "1e2f123f08abd8a7d598dc3deb126448b7f542ff842d0d0c95a2f6a24248fe09"
+}
