@@ -70,6 +70,11 @@ impl CommitSequence {
     pub fn next(&self) -> Self {
         Self(self.0 + 1)
     }
+
+    /// The position just below this one, saturating at [`Self::BEGIN`].
+    pub fn prev(&self) -> Self {
+        Self(self.0.saturating_sub(1))
+    }
 }
 
 impl Default for CommitSequence {
