@@ -190,6 +190,7 @@ where
                     &pool,
                     persistent_cache.clone(),
                     config.event_buffer_size,
+                    config.event_cache_size,
                     config.backfill_page_size,
                     config.commit_checkpoint_every,
                     config.commit_checkpoint_interval,
