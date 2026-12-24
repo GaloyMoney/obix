@@ -66,6 +66,7 @@ use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 
 use job::CurrentJob;
+use tracing::Instrument;
 
 use crate::out::lane::{InsertOrder, Lane};
 use crate::out::subscription::StreamPosition;
@@ -760,20 +761,54 @@ pub(crate) async fn open_landing_op<L: Landing>(
     Ok(op)
 }
 
+fn flush_batch_span(
+    job_id: &job::JobId,
+    job_type: &job::JobType,
+    reason: &'static str,
+    collected: usize,
+    checkpoint_seq: u64,
+) -> tracing::Span {
+    let caller_span = tracing::Span::current();
+    let span = tracing::info_span!(
+        parent: None,
+        "outbox.flush_batch",
+        job_id = %job_id,
+        job_type = %job_type,
+        reason = reason,
+        collected = collected,
+        checkpoint_seq = checkpoint_seq,
+        otel.status_code = tracing::field::Empty,
+    );
+    if !caller_span.is_none() {
+        span.follows_from(&caller_span);
+    }
+    span
+}
+
+fn persist_checkpoint_span(
+    job_id: &job::JobId,
+    job_type: &job::JobType,
+    checkpoint_seq: u64,
+) -> tracing::Span {
+    let caller_span = tracing::Span::current();
+    let span = tracing::info_span!(
+        parent: None,
+        "outbox.persist_checkpoint",
+        job_id = %job_id,
+        job_type = %job_type,
+        checkpoint_seq = checkpoint_seq,
+        otel.status_code = tracing::field::Empty,
+    );
+    if !caller_span.is_none() {
+        span.follows_from(&caller_span);
+    }
+    span
+}
+
 /// Land the pending batch, if any: hand collected items to the handler's
 /// flush (inside a transaction opened for the landing) → checkpoint at the
 /// last fully handled sequence → commit. Also lands a runner-committed op
 /// left in `op_slot` by [`EventCtx::consume`]. No-op when nothing is pending.
-#[tracing::instrument(
-    name = "outbox.flush_batch",
-    skip_all,
-    fields(
-        reason = reason,
-        collected = parts.tracker.collected,
-        checkpoint_seq = u64::from(parts.state.sequence),
-    ),
-    err
-)]
 async fn land_batch<B: Default, L: Landing>(
     parts: &mut CtxParts<'_, L>,
     batch: &mut B,
@@ -784,6 +819,32 @@ async fn land_batch<B: Default, L: Landing>(
     if parts.op_slot.is_none() && parts.tracker.collected == 0 {
         return Ok(L::idle());
     }
+    let span = flush_batch_span(
+        parts.current_job.id(),
+        parts.current_job.job_type(),
+        reason,
+        parts.tracker.collected,
+        u64::from(parts.state.sequence),
+    );
+    async move {
+        let res = land_batch_inner(parts, batch, flusher, reason, force).await;
+        if let Err(ref error) = res {
+            tracing::Span::current().record("otel.status_code", "ERROR");
+            tracing::error!(error = %error);
+        }
+        res
+    }
+    .instrument(span)
+    .await
+}
+
+async fn land_batch_inner<B: Default, L: Landing>(
+    parts: &mut CtxParts<'_, L>,
+    batch: &mut B,
+    flusher: &dyn ItemFlush<B, L::Verdict>,
+    reason: &'static str,
+    force: bool,
+) -> Result<L::Landed, HandlerError> {
     if parts.tracker.collected > 0 && parts.tracker.deadline().is_some() {
         // A singleton consume fences and drains the accumulator before it
         // opens an isolated op, and it closes the window first (see
@@ -878,19 +939,31 @@ pub(crate) async fn commit_checkpoint(
 
 /// Persist the checkpoint on its own — used for skip-only stretches where no
 /// work op ever materialized, bounded by the configured checkpoint interval.
-#[tracing::instrument(
-    name = "outbox.persist_checkpoint",
-    skip_all,
-    fields(checkpoint_seq = u64::from(state.sequence)),
-    err
-)]
 pub(crate) async fn persist_checkpoint(
     current_job: &mut CurrentJob,
     state: &OutboxEventJobState,
     mirror: Option<&dyn CheckpointMirror>,
 ) -> Result<(), ObixFault> {
-    let op = es_entity::DbOp::init_with_clock(current_job.pool(), current_job.clock()).await?;
-    commit_checkpoint(current_job, op, state, mirror).await
+    let span = persist_checkpoint_span(
+        current_job.id(),
+        current_job.job_type(),
+        u64::from(state.sequence),
+    );
+    async move {
+        let res = async {
+            let op =
+                es_entity::DbOp::init_with_clock(current_job.pool(), current_job.clock()).await?;
+            commit_checkpoint(current_job, op, state, mirror).await
+        }
+        .await;
+        if let Err(ref error) = res {
+            tracing::Span::current().record("otel.status_code", "ERROR");
+            tracing::error!(error = %error);
+        }
+        res
+    }
+    .instrument(span)
+    .await
 }
 
 /// Per-event decision point handed to
@@ -1451,5 +1524,132 @@ mod tests {
             serde_json::to_string(&state).expect("serializes"),
             r#"{"sequence":7}"#
         );
+    }
+
+    #[test]
+    fn batch_and_checkpoint_spans_detach_with_follows_from_link_to_worker() {
+        use opentelemetry::trace::{SpanId, Status, TracerProvider as _};
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("obix-ctx-test")));
+        let job_id = job::JobId::new();
+        let job_type = job::JobType::new("outbox_test_subscriber");
+        let expected_job_id = job_id.to_string();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let worker_span = tracing::info_span!("job.execute_job");
+            worker_span.in_scope(|| {
+                let flush = flush_batch_span(&job_id, &job_type, "backlog_drained", 3, 42);
+                flush.in_scope(|| {
+                    tracing::Span::current().record("otel.status_code", "ERROR");
+                });
+                let checkpoint = persist_checkpoint_span(&job_id, &job_type, 42);
+                checkpoint.in_scope(|| {});
+            });
+
+            // Both spans must export immediately while the resident job.execute_job
+            // span is still open, with no missing parent reference.
+            provider
+                .force_flush()
+                .expect("flush batch/checkpoint spans while worker alive");
+            let while_worker_alive = exporter.get_finished_spans().expect("finished spans");
+            assert!(
+                !while_worker_alive
+                    .iter()
+                    .any(|span| span.name == "job.execute_job"),
+                "worker span should still be open"
+            );
+
+            drop(worker_span);
+            provider.force_flush().expect("flush worker span");
+            let all_finished = exporter.get_finished_spans().expect("all finished spans");
+            let worker = all_finished
+                .iter()
+                .find(|span| span.name == "job.execute_job")
+                .expect("worker span");
+
+            for span_name in ["outbox.flush_batch", "outbox.persist_checkpoint"] {
+                let span = while_worker_alive
+                    .iter()
+                    .find(|s| s.name == span_name)
+                    .unwrap_or_else(|| panic!("missing {span_name} while worker alive"));
+                assert_eq!(span.parent_span_id, SpanId::INVALID);
+                assert_ne!(span.span_context.trace_id(), worker.span_context.trace_id());
+                assert_eq!(
+                    span.links.len(),
+                    1,
+                    "{span_name} should link to worker span"
+                );
+                let link_ctx = &span.links[0].span_context;
+                assert_eq!(link_ctx.trace_id(), worker.span_context.trace_id());
+                assert_eq!(link_ctx.span_id(), worker.span_context.span_id());
+                let job_id_attr = span
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == "job_id")
+                    .map(|kv| kv.value.as_str());
+                assert_eq!(job_id_attr.as_deref(), Some(expected_job_id.as_str()));
+                let job_type_attr = span
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == "job_type")
+                    .map(|kv| kv.value.as_str());
+                assert_eq!(job_type_attr.as_deref(), Some("outbox_test_subscriber"));
+            }
+
+            let flush_span = while_worker_alive
+                .iter()
+                .find(|s| s.name == "outbox.flush_batch")
+                .expect("flush span");
+            assert!(matches!(flush_span.status, Status::Error { .. }));
+            let checkpoint_span = while_worker_alive
+                .iter()
+                .find(|s| s.name == "outbox.persist_checkpoint")
+                .expect("checkpoint span");
+            assert_eq!(checkpoint_span.status, Status::Unset);
+        });
+
+        provider.shutdown().expect("shutdown tracer provider");
+    }
+
+    #[test]
+    fn batch_and_checkpoint_spans_without_active_worker_have_no_links() {
+        use opentelemetry::trace::{SpanId, TracerProvider as _};
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("obix-ctx-test")));
+        let job_id = job::JobId::new();
+        let job_type = job::JobType::new("outbox_test_subscriber");
+
+        tracing::subscriber::with_default(subscriber, || {
+            let flush = flush_batch_span(&job_id, &job_type, "shutdown", 0, 1);
+            flush.in_scope(|| {});
+            let checkpoint = persist_checkpoint_span(&job_id, &job_type, 1);
+            checkpoint.in_scope(|| {});
+        });
+
+        provider.force_flush().expect("flush spans");
+        let finished = exporter.get_finished_spans().expect("finished spans");
+        for span_name in ["outbox.flush_batch", "outbox.persist_checkpoint"] {
+            let span = finished
+                .iter()
+                .find(|s| s.name == span_name)
+                .unwrap_or_else(|| panic!("missing {span_name}"));
+            assert_eq!(span.parent_span_id, SpanId::INVALID);
+            assert!(span.links.is_empty());
+        }
+        provider.shutdown().expect("shutdown tracer provider");
     }
 }

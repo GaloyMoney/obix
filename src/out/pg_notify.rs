@@ -1,7 +1,6 @@
 use crate::error::ObixFault;
 use es_entity::errlanes::Laned;
 use tokio::sync::mpsc;
-use tracing::Instrument;
 
 use std::time::Duration;
 
@@ -31,6 +30,11 @@ pub async fn spawn_pg_listener(
     // at init, not as an endlessly-retrying background task.
     let mut listener = connect_and_listen(&pool, channel).await?;
 
+    // Deliberately not wrapped in a server-lifetime span (matching the other
+    // supervised loops in obix): an outer span would either pin the caller's
+    // init span open until shutdown or leave reconnect/error child spans with
+    // an unclosed parent during live operation. Each event span below carries
+    // `channel` directly.
     let pump = async move {
         loop {
             // `try_recv` (unlike `recv`) surfaces connection loss as
@@ -50,7 +54,7 @@ pub async fn spawn_pg_listener(
                         .send(NotifyMessage::Notification(notification))
                         .await
                     {
-                        record_forward_failed(&e);
+                        record_forward_failed(channel, &e);
                         break;
                     }
                 }
@@ -58,9 +62,9 @@ pub async fn spawn_pg_listener(
                     // Connection was lost; sqlx already reconnected and
                     // re-issued LISTEN. Tell the cache to resync for
                     // whatever was notified during the gap.
-                    record_connection_lost();
+                    record_connection_lost(channel);
                     if let Err(e) = notification_tx.send(NotifyMessage::Resync).await {
-                        record_forward_failed(&e);
+                        record_forward_failed(channel, &e);
                         break;
                     }
                 }
@@ -72,32 +76,31 @@ pub async fn spawn_pg_listener(
                     // outbox permanently deaf while every consumer still
                     // looks healthy. Rebuild the listener with capped
                     // backoff, then resync.
-                    record_recv_error(&error);
+                    record_recv_error(channel, &error);
                     let mut backoff = INITIAL_RECONNECT_BACKOFF;
                     listener = loop {
                         tokio::time::sleep(backoff).await;
                         match connect_and_listen(&pool, channel).await {
                             Ok(listener) => break listener,
                             Err(error) => {
-                                record_reconnect_failed(error);
+                                record_reconnect_failed(channel, error);
                                 backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
                             }
                         }
                     };
-                    record_reconnected();
+                    record_reconnected(channel);
                     // Resync only after LISTEN is active again: anything
                     // published before this point is covered by the resync
                     // (the head re-read happens after), anything after by
                     // regular notifications.
                     if let Err(e) = notification_tx.send(NotifyMessage::Resync).await {
-                        record_forward_failed(&e);
+                        record_forward_failed(channel, &e);
                         break;
                     }
                 }
             }
         }
-    }
-    .instrument(tracing::info_span!("obix.pg_listener", channel));
+    };
 
     Ok(OwnedTaskHandle::new(spawn_supervised(
         "obix::pg_listener",
@@ -118,16 +121,17 @@ async fn connect_and_listen(
     name = "obix.pg_listener.recv_error",
     level = "error",
     skip_all,
-    fields(otel.status_code = "ERROR", error = %error),
+    fields(otel.status_code = "ERROR", channel = channel, error = %error),
 )]
-fn record_recv_error(error: &sqlx::Error) {}
+fn record_recv_error(channel: &'static str, error: &sqlx::Error) {}
 
 #[tracing::instrument(
     name = "obix.pg_listener.connection_lost",
     level = "error",
-    fields(otel.status_code = "ERROR"),
+    skip_all,
+    fields(otel.status_code = "ERROR", channel = channel),
 )]
-fn record_connection_lost() {}
+fn record_connection_lost(channel: &'static str) {}
 
 #[tracing::instrument(
     name = "obix.pg_listener.reconnect_failed",
@@ -135,6 +139,7 @@ fn record_connection_lost() {}
     skip_all,
     fields(
         otel.status_code = "ERROR",
+        channel = channel,
         error = tracing::field::Empty,
         error.lane = tracing::field::Empty,
         error.code = tracing::field::Empty,
@@ -143,17 +148,100 @@ fn record_connection_lost() {}
         exception.type = tracing::field::Empty,
     ),
 )]
-fn record_reconnect_failed(fault: impl Into<ObixFault>) {
+fn record_reconnect_failed(channel: &'static str, fault: impl Into<ObixFault>) {
     fault.into().record(&tracing::Span::current());
 }
 
-#[tracing::instrument(name = "obix.pg_listener.reconnected", level = "warn")]
-fn record_reconnected() {}
+#[tracing::instrument(
+    name = "obix.pg_listener.reconnected",
+    level = "warn",
+    skip_all,
+    fields(channel = channel),
+)]
+fn record_reconnected(channel: &'static str) {}
 
 #[tracing::instrument(
     name = "obix.pg_listener.forward_failed",
     level = "error",
     skip_all,
-    fields(otel.status_code = "ERROR", error = %error),
+    fields(otel.status_code = "ERROR", channel = channel, error = %error),
 )]
-fn record_forward_failed<T>(error: &tokio::sync::mpsc::error::SendError<T>) {}
+fn record_forward_failed<T>(channel: &'static str, error: &tokio::sync::mpsc::error::SendError<T>) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{record_connection_lost, record_reconnected};
+    use crate::handle::spawn_supervised;
+    use opentelemetry::trace::{SpanId, TracerProvider as _};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[test]
+    fn pg_listener_does_not_pin_init_parent_and_records_root_event_spans() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("obix-pg-listener")));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let (recorded_tx, recorded_rx) = tokio::sync::oneshot::channel();
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+                let init_span = tracing::info_span!("lana_app.init");
+                let handle = init_span.in_scope(|| {
+                    spawn_supervised("obix::pg_listener", async move {
+                        record_connection_lost("outbox_events");
+                        record_reconnected("outbox_events");
+                        let _ = recorded_tx.send(());
+                        let _ = stop_rx.await;
+                    })
+                });
+                drop(init_span);
+
+                recorded_rx.await.expect("listener recorded events");
+                provider
+                    .force_flush()
+                    .expect("flush spans while listener alive");
+                let finished = exporter.get_finished_spans().expect("finished spans");
+
+                let init = finished
+                    .iter()
+                    .find(|span| span.name == "lana_app.init")
+                    .expect("init span must close and export while pg_listener is still alive");
+                assert_eq!(init.parent_span_id, SpanId::INVALID);
+                let init_trace_id = init.span_context.trace_id();
+
+                for span_name in [
+                    "obix.pg_listener.connection_lost",
+                    "obix.pg_listener.reconnected",
+                ] {
+                    let span = finished
+                        .iter()
+                        .find(|s| s.name == span_name)
+                        .unwrap_or_else(|| panic!("missing {span_name} while listener alive"));
+                    assert_eq!(span.parent_span_id, SpanId::INVALID);
+                    assert_ne!(span.span_context.trace_id(), init_trace_id);
+                    let channel_attr = span
+                        .attributes
+                        .iter()
+                        .find(|kv| kv.key.as_str() == "channel")
+                        .map(|kv| kv.value.as_str());
+                    assert_eq!(channel_attr.as_deref(), Some("outbox_events"));
+                }
+
+                let _ = stop_tx.send(());
+                handle.abort();
+            });
+        });
+
+        provider.shutdown().expect("shutdown tracer provider");
+    }
+}
