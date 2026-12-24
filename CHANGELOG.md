@@ -1,3 +1,11 @@
+# [obix release v0.22.6](https://github.com/GaloyMoney/obix/releases/tag/0.22.6)
+
+
+
+### Bug Fixes
+
+- Detach pg_listener and periodic outbox batch spans (#221)
+
 # [obix release v0.22.5](https://github.com/GaloyMoney/obix/releases/tag/0.22.5)
 
 
