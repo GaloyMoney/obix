@@ -20,6 +20,10 @@ pub(crate) enum NotifyMessage {
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
+fn pg_listener_span(channel: &'static str) -> tracing::Span {
+    tracing::info_span!(parent: None, "obix.pg_listener", channel)
+}
+
 pub async fn spawn_pg_listener(
     pool: &sqlx::PgPool,
     channel: &'static str,
@@ -97,7 +101,7 @@ pub async fn spawn_pg_listener(
             }
         }
     }
-    .instrument(tracing::info_span!("obix.pg_listener", channel));
+    .instrument(pg_listener_span(channel));
 
     Ok(OwnedTaskHandle::new(spawn_supervised(
         "obix::pg_listener",
@@ -157,3 +161,50 @@ fn record_reconnected() {}
     fields(otel.status_code = "ERROR", error = %error),
 )]
 fn record_forward_failed<T>(error: &tokio::sync::mpsc::error::SendError<T>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::pg_listener_span;
+    use opentelemetry::trace::{SpanId, TracerProvider as _};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[test]
+    fn pg_listener_span_does_not_pin_init_parent() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("obix-pg-listener")));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let init_span = tracing::info_span!("lana_app.init");
+            let listener_span = init_span.in_scope(|| pg_listener_span("outbox_events"));
+            drop(init_span);
+
+            provider
+                .force_flush()
+                .expect("flush spans while listener alive");
+            let finished = exporter.get_finished_spans().expect("finished spans");
+            let init = finished
+                .iter()
+                .find(|span| span.name == "lana_app.init")
+                .expect("init span must close and export while pg_listener is still alive");
+            assert_eq!(init.parent_span_id, SpanId::INVALID);
+            let init_trace_id = init.span_context.trace_id();
+
+            drop(listener_span);
+            provider.force_flush().expect("flush listener span");
+            let all_finished = exporter.get_finished_spans().expect("all finished spans");
+            let listener = all_finished
+                .iter()
+                .find(|span| span.name == "obix.pg_listener")
+                .expect("pg_listener span exported on drop");
+            assert_eq!(listener.parent_span_id, SpanId::INVALID);
+            assert_ne!(listener.span_context.trace_id(), init_trace_id);
+        });
+
+        provider.shutdown().expect("shutdown tracer provider");
+    }
+}
