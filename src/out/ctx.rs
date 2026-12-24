@@ -763,35 +763,44 @@ pub(crate) async fn open_landing_op<L: Landing>(
 
 fn flush_batch_span(
     job_id: &job::JobId,
+    job_type: &job::JobType,
     reason: &'static str,
     collected: usize,
     checkpoint_seq: u64,
 ) -> tracing::Span {
-    let worker_span = tracing::Span::current();
+    let caller_span = tracing::Span::current();
     let span = tracing::info_span!(
         parent: None,
         "outbox.flush_batch",
         job_id = %job_id,
+        job_type = %job_type,
         reason = reason,
         collected = collected,
         checkpoint_seq = checkpoint_seq,
+        otel.status_code = tracing::field::Empty,
     );
-    if !worker_span.is_none() {
-        span.follows_from(&worker_span);
+    if !caller_span.is_none() {
+        span.follows_from(&caller_span);
     }
     span
 }
 
-fn persist_checkpoint_span(job_id: &job::JobId, checkpoint_seq: u64) -> tracing::Span {
-    let worker_span = tracing::Span::current();
+fn persist_checkpoint_span(
+    job_id: &job::JobId,
+    job_type: &job::JobType,
+    checkpoint_seq: u64,
+) -> tracing::Span {
+    let caller_span = tracing::Span::current();
     let span = tracing::info_span!(
         parent: None,
         "outbox.persist_checkpoint",
         job_id = %job_id,
+        job_type = %job_type,
         checkpoint_seq = checkpoint_seq,
+        otel.status_code = tracing::field::Empty,
     );
-    if !worker_span.is_none() {
-        span.follows_from(&worker_span);
+    if !caller_span.is_none() {
+        span.follows_from(&caller_span);
     }
     span
 }
@@ -807,8 +816,12 @@ async fn land_batch<B: Default, L: Landing>(
     reason: &'static str,
     force: bool,
 ) -> Result<L::Landed, HandlerError> {
+    if parts.op_slot.is_none() && parts.tracker.collected == 0 {
+        return Ok(L::idle());
+    }
     let span = flush_batch_span(
         parts.current_job.id(),
+        parts.current_job.job_type(),
         reason,
         parts.tracker.collected,
         u64::from(parts.state.sequence),
@@ -816,6 +829,7 @@ async fn land_batch<B: Default, L: Landing>(
     async move {
         let res = land_batch_inner(parts, batch, flusher, reason, force).await;
         if let Err(ref error) = res {
+            tracing::Span::current().record("otel.status_code", "ERROR");
             tracing::error!(error = %error);
         }
         res
@@ -831,9 +845,6 @@ async fn land_batch_inner<B: Default, L: Landing>(
     reason: &'static str,
     force: bool,
 ) -> Result<L::Landed, HandlerError> {
-    if parts.op_slot.is_none() && parts.tracker.collected == 0 {
-        return Ok(L::idle());
-    }
     if parts.tracker.collected > 0 && parts.tracker.deadline().is_some() {
         // A singleton consume fences and drains the accumulator before it
         // opens an isolated op, and it closes the window first (see
@@ -933,7 +944,11 @@ pub(crate) async fn persist_checkpoint(
     state: &OutboxEventJobState,
     mirror: Option<&dyn CheckpointMirror>,
 ) -> Result<(), ObixFault> {
-    let span = persist_checkpoint_span(current_job.id(), u64::from(state.sequence));
+    let span = persist_checkpoint_span(
+        current_job.id(),
+        current_job.job_type(),
+        u64::from(state.sequence),
+    );
     async move {
         let res = async {
             let op =
@@ -942,6 +957,7 @@ pub(crate) async fn persist_checkpoint(
         }
         .await;
         if let Err(ref error) = res {
+            tracing::Span::current().record("otel.status_code", "ERROR");
             tracing::error!(error = %error);
         }
         res
@@ -1512,7 +1528,7 @@ mod tests {
 
     #[test]
     fn batch_and_checkpoint_spans_detach_with_follows_from_link_to_worker() {
-        use opentelemetry::trace::{SpanId, TracerProvider as _};
+        use opentelemetry::trace::{SpanId, Status, TracerProvider as _};
         use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
         use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -1523,14 +1539,17 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("obix-ctx-test")));
         let job_id = job::JobId::new();
+        let job_type = job::JobType::new("outbox_test_subscriber");
         let expected_job_id = job_id.to_string();
 
         tracing::subscriber::with_default(subscriber, || {
             let worker_span = tracing::info_span!("job.execute_job");
             worker_span.in_scope(|| {
-                let flush = flush_batch_span(&job_id, "backlog_drained", 3, 42);
-                flush.in_scope(|| {});
-                let checkpoint = persist_checkpoint_span(&job_id, 42);
+                let flush = flush_batch_span(&job_id, &job_type, "backlog_drained", 3, 42);
+                flush.in_scope(|| {
+                    tracing::Span::current().record("otel.status_code", "ERROR");
+                });
+                let checkpoint = persist_checkpoint_span(&job_id, &job_type, 42);
                 checkpoint.in_scope(|| {});
             });
 
@@ -1576,7 +1595,24 @@ mod tests {
                     .find(|kv| kv.key.as_str() == "job_id")
                     .map(|kv| kv.value.as_str());
                 assert_eq!(job_id_attr.as_deref(), Some(expected_job_id.as_str()));
+                let job_type_attr = span
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == "job_type")
+                    .map(|kv| kv.value.as_str());
+                assert_eq!(job_type_attr.as_deref(), Some("outbox_test_subscriber"));
             }
+
+            let flush_span = while_worker_alive
+                .iter()
+                .find(|s| s.name == "outbox.flush_batch")
+                .expect("flush span");
+            assert!(matches!(flush_span.status, Status::Error { .. }));
+            let checkpoint_span = while_worker_alive
+                .iter()
+                .find(|s| s.name == "outbox.persist_checkpoint")
+                .expect("checkpoint span");
+            assert_eq!(checkpoint_span.status, Status::Unset);
         });
 
         provider.shutdown().expect("shutdown tracer provider");
@@ -1595,11 +1631,12 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("obix-ctx-test")));
         let job_id = job::JobId::new();
+        let job_type = job::JobType::new("outbox_test_subscriber");
 
         tracing::subscriber::with_default(subscriber, || {
-            let flush = flush_batch_span(&job_id, "shutdown", 0, 1);
+            let flush = flush_batch_span(&job_id, &job_type, "shutdown", 0, 1);
             flush.in_scope(|| {});
-            let checkpoint = persist_checkpoint_span(&job_id, 1);
+            let checkpoint = persist_checkpoint_span(&job_id, &job_type, 1);
             checkpoint.in_scope(|| {});
         });
 
