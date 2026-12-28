@@ -38,18 +38,18 @@ pub use inbox::{
 pub use obix_macros::{EphemeralSelection, MailboxTables, OutboxEvent};
 pub use out::{
     BirthAheadOfFrontier, CatchUp, CatchUpId, CatchUpJoinTimeout, CatchUps, CommitLaneDisabled,
-    CommitOrder, CouldNotDecodeStored, DecodeFailure, Delivery, EphemeralConfig, EphemeralEvent,
-    EphemeralEventType, EphemeralOutbox, EphemeralOutboxEvent, EphemeralOutboxListener,
-    EphemeralSelection, EphemeralSubscriber, EphemeralSubscriberConfig, EphemeralSubscription,
-    EventCtx, EventDelivery, FinishedAtFence, FlushError, FlushOp, FlushOutcome, Handled,
-    InsertOrder, IsolatedOp, JoinableEventCtx, JoinableHandle, JoinableSubscriber,
-    JoinableSubscriberConfig, KeyRetired, KeyedEventCtx, KeyedSubscriber, KeyedSubscriberConfig,
-    Lane, LaneMismatch, NoSuchSubscription, Ordering, Outbox, OutboxEventJobConfig,
-    PartitionMaintainerConfig, Partitions, PostPersistHook, RawPayload, ResumeAheadOfCheckpoint,
-    ResumeProbeFailed, Scope, SingletonSubscriber, StagedOp, StreamPosition, SubscribeRejection,
-    Subscription, SubscriptionDef, SubscriptionRejection, SubscriptionSnapshot,
-    SubscriptionStreamStatus, Subscriptions, Suspended, UndecodableDelivery, UndecodableEventError,
-    WakeKey, WakeKeys,
+    CommitOrder, CommitOrderSnapshotCursor, CouldNotDecodeStored, DecodeFailure, Delivery,
+    EphemeralConfig, EphemeralEvent, EphemeralEventType, EphemeralOutbox, EphemeralOutboxEvent,
+    EphemeralOutboxListener, EphemeralSelection, EphemeralSubscriber, EphemeralSubscriberConfig,
+    EphemeralSubscription, EventCtx, EventDelivery, FinishedAtFence, FlushError, FlushOp,
+    FlushOutcome, Handled, InsertOrder, InsertOrderSnapshotCursor, IsolatedOp, JoinableEventCtx,
+    JoinableHandle, JoinableSubscriber, JoinableSubscriberConfig, KeyRetired, KeyedEventCtx,
+    KeyedSubscriber, KeyedSubscriberConfig, Lane, LaneMismatch, NoSuchSubscription, Ordering,
+    Outbox, OutboxEventJobConfig, PartitionMaintainerConfig, Partitions, PostPersistHook,
+    RawPayload, ResumeAheadOfCheckpoint, ResumeProbeFailed, Scope, SingletonSubscriber,
+    SnapshotEvent, StagedOp, StreamPosition, SubscribeRejection, Subscription, SubscriptionDef,
+    SubscriptionRejection, SubscriptionSnapshot, SubscriptionStreamStatus, Subscriptions,
+    Suspended, UndecodableDelivery, UndecodableEventError, WakeKey, WakeKeys,
 };
 #[doc(hidden)]
 pub use payload_json::{PayloadJson, serialize_payload, serialize_raw_payload};
