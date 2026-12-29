@@ -40,6 +40,8 @@ where
 #[derive(Clone)]
 pub struct EphemeralSubscriberConfig {
     pub job_type: JobType,
+    /// Backoff for the subscriber when its handler errors. Defaults to
+    /// [`DEFAULT_RESIDENT_RETRY_SETTINGS`](crate::DEFAULT_RESIDENT_RETRY_SETTINGS).
     pub retry_settings: RetrySettings,
 }
 
@@ -47,7 +49,7 @@ impl EphemeralSubscriberConfig {
     pub fn new(job_type: JobType) -> Self {
         Self {
             job_type,
-            retry_settings: RetrySettings::default(),
+            retry_settings: crate::DEFAULT_RESIDENT_RETRY_SETTINGS,
         }
     }
 
@@ -178,5 +180,33 @@ where
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_uses_resident_retry_defaults() {
+        let config = EphemeralSubscriberConfig::new(JobType::new("ephemeral-retry-default"));
+        assert_eq!(
+            format!("{:?}", config.retry_settings),
+            format!("{:?}", crate::DEFAULT_RESIDENT_RETRY_SETTINGS)
+        );
+    }
+
+    #[test]
+    fn config_carries_overridden_retry_settings() {
+        let custom = RetrySettings {
+            attempt_reset_after_healthy_run: None,
+            ..RetrySettings::default()
+        };
+        let config = EphemeralSubscriberConfig::new(JobType::new("ephemeral-retry-custom"))
+            .with_retry_settings(custom.clone());
+        assert_eq!(
+            format!("{:?}", config.retry_settings),
+            format!("{custom:?}")
+        );
     }
 }

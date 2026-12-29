@@ -306,6 +306,11 @@ impl std::fmt::Display for Ordering {
 #[derive(Clone)]
 pub struct OutboxEventJobConfig {
     pub job_type: JobType,
+    /// Backoff for the subscriber when its handler errors. Defaults to
+    /// [`DEFAULT_RESIDENT_RETRY_SETTINGS`](crate::DEFAULT_RESIDENT_RETRY_SETTINGS)
+    /// (1s..8s..30s with 20% jitter and a 60s healthy-run attempt reset) rather
+    /// than [`RetrySettings::default`], so occasional transient failures on an
+    /// always-on listener do not escalate into multi-hour stalls.
     pub retry_settings: RetrySettings,
     pub max_batch_size: usize,
     pub checkpoint_interval: std::time::Duration,
@@ -317,10 +322,13 @@ pub struct OutboxEventJobConfig {
 }
 
 impl OutboxEventJobConfig {
+    /// Construct a singleton subscriber config with resident-appropriate
+    /// defaults — in particular
+    /// [`DEFAULT_RESIDENT_RETRY_SETTINGS`](crate::DEFAULT_RESIDENT_RETRY_SETTINGS).
     pub fn new(job_type: JobType) -> Self {
         Self {
             job_type,
-            retry_settings: RetrySettings::default(),
+            retry_settings: crate::DEFAULT_RESIDENT_RETRY_SETTINGS,
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             batch_window: std::time::Duration::ZERO,
@@ -328,6 +336,7 @@ impl OutboxEventJobConfig {
         }
     }
 
+    /// Override [`retry_settings`](Self::retry_settings) for this subscriber.
     pub fn with_retry_settings(mut self, settings: RetrySettings) -> Self {
         self.retry_settings = settings;
         self
@@ -1131,11 +1140,42 @@ mod tests {
     }
 
     #[test]
-    fn job_config_retries_on_the_job_default() {
+    fn job_config_uses_resident_retry_defaults() {
         let config = OutboxEventJobConfig::new(JobType::new("singleton-retry-default"));
         assert_eq!(
             format!("{:?}", config.retry_settings),
-            format!("{:?}", RetrySettings::default())
+            format!("{:?}", crate::DEFAULT_RESIDENT_RETRY_SETTINGS)
+        );
+        assert_eq!(
+            config.retry_settings.backoff.transient_min(),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            config.retry_settings.backoff.fatal_min(),
+            std::time::Duration::from_secs(8)
+        );
+        assert_eq!(
+            config.retry_settings.backoff.max(),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(config.retry_settings.backoff.jitter_pct(), 20);
+        assert_eq!(
+            config.retry_settings.attempt_reset_after_healthy_run,
+            Some(std::time::Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn job_config_carries_overridden_retry_settings() {
+        let custom = RetrySettings {
+            attempt_reset_after_healthy_run: None,
+            ..RetrySettings::default()
+        };
+        let config = OutboxEventJobConfig::new(JobType::new("singleton-retry-custom"))
+            .with_retry_settings(custom.clone());
+        assert_eq!(
+            format!("{:?}", config.retry_settings),
+            format!("{custom:?}")
         );
     }
 }

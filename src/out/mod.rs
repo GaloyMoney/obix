@@ -40,6 +40,7 @@ pub use self::subscription::{
     StreamPosition, Subscription, SubscriptionRejection, SubscriptionSnapshot,
     SubscriptionStreamStatus,
 };
+pub use crate::config::DEFAULT_RESIDENT_RETRY_SETTINGS;
 use crate::{
     config::*,
     error::ObixFault,
