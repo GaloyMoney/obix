@@ -45,9 +45,10 @@ pub use out::{
     FlushOutcome, Handled, InsertOrder, InsertOrderSnapshotCursor, IsolatedOp, JoinableEventCtx,
     JoinableHandle, JoinableSubscriber, JoinableSubscriberConfig, KeyRetired, KeyedEventCtx,
     KeyedSubscriber, KeyedSubscriberConfig, Lane, LaneMismatch, NoSuchSubscription, Ordering,
-    Outbox, OutboxEventJobConfig, PartitionMaintainerConfig, Partitions, PostPersistHook,
-    RawPayload, ResumeAheadOfCheckpoint, ResumeProbeFailed, Scope, SingletonSubscriber,
-    SnapshotEvent, StagedOp, StreamPosition, SubscribeRejection, Subscription, SubscriptionDef,
+    Outbox, OutboxEventJobConfig, ParallelCommitOrderSnapshotCursor, PartitionMaintainerConfig,
+    Partitions, PostPersistHook, PrefetchInsertOrderSnapshotCursor, RawPayload,
+    ResumeAheadOfCheckpoint, ResumeProbeFailed, Scope, SingletonSubscriber, SnapshotEvent,
+    SnapshotId, StagedOp, StreamPosition, SubscribeRejection, Subscription, SubscriptionDef,
     SubscriptionRejection, SubscriptionSnapshot, SubscriptionStreamStatus, Subscriptions,
     Suspended, UndecodableDelivery, UndecodableEventError, WakeKey, WakeKeys,
 };
