@@ -34,11 +34,111 @@ pub struct SnapshotEvent<P> {
     pub event_context_json: Option<String>,
 }
 
+type RawCommitDbRow = (i64, i64, DateTime<Utc>, String, Option<String>);
+type RawInsertDbRow = (i64, DateTime<Utc>, String, Option<String>);
+
 struct CommitMemberRow {
     sequence: i64,
     recorded_at: DateTime<Utc>,
     payload_json: String,
     event_context_json: Option<String>,
+}
+
+struct SequenceWindow {
+    last_sequence: i64,
+    max_sequence: i64,
+    batch_size: i64,
+    exhausted: bool,
+}
+
+impl SequenceWindow {
+    fn new(max_sequence: Option<i64>, batch_size: i64) -> Self {
+        let max_sequence = max_sequence.unwrap_or(0);
+        Self {
+            last_sequence: 0,
+            max_sequence,
+            batch_size,
+            exhausted: max_sequence <= 0,
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn last_sequence(&self) -> i64 {
+        self.last_sequence
+    }
+
+    fn batch_size(&self) -> i64 {
+        self.batch_size
+    }
+
+    fn next_bounds(&mut self) -> Option<(i64, i64)> {
+        if self.exhausted || self.last_sequence >= self.max_sequence {
+            self.exhausted = true;
+            return None;
+        }
+        let end = self
+            .last_sequence
+            .saturating_add(self.batch_size)
+            .min(self.max_sequence);
+        Some((self.last_sequence, end))
+    }
+
+    fn advance_bounded(&mut self, window_end: i64) {
+        self.last_sequence = window_end;
+        if window_end >= self.max_sequence {
+            self.exhausted = true;
+        }
+    }
+
+    fn should_fallback_after_empty(&mut self, window_end: i64) -> bool {
+        self.last_sequence = window_end;
+        if window_end >= self.max_sequence {
+            self.exhausted = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn advance_fallback(
+        &mut self,
+        last_seq: Option<i64>,
+        row_count: usize,
+    ) -> Result<(), ObixFault> {
+        let Some(last_seq) = last_seq else {
+            self.last_sequence = self.max_sequence;
+            self.exhausted = true;
+            return Ok(());
+        };
+        self.last_sequence = last_seq;
+        if i64::try_from(row_count).classify::<SnapshotIntegerOutOfRange>()? < self.batch_size
+            || last_seq >= self.max_sequence
+        {
+            self.exhausted = true;
+        }
+        Ok(())
+    }
+}
+
+async fn ensure_window<'a>(
+    window: &'a mut Option<SequenceWindow>,
+    conn: &mut sqlx::PgConnection,
+    table: &str,
+    batch_size: i64,
+) -> Result<&'a mut SequenceWindow, ObixFault> {
+    match window {
+        Some(existing) => Ok(existing),
+        None => {
+            let sql = format!("SELECT MAX(sequence) FROM {table}");
+            let max_sequence = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&mut *conn)
+                .await?;
+            Ok(window.insert(SequenceWindow::new(max_sequence, batch_size)))
+        }
+    }
 }
 
 /// Read-only cursor streaming payload-bearing rows from
@@ -48,11 +148,10 @@ struct CommitMemberRow {
 /// their first appearance, matching the live commit-ordered lane while reading
 /// strictly through the caller's `&mut sqlx::PgConnection`.
 pub struct CommitOrderSnapshotCursor<Tables = DefaultMailboxTables> {
-    last_sequence: i64,
+    window: Option<SequenceWindow>,
     commit_head: u64,
     seen_groups: HashMap<i64, i64>,
     buffer: VecDeque<SnapshotEvent<CommitSequence>>,
-    exhausted: bool,
     until_recorded_at: Option<DateTime<Utc>>,
     batch_size: i64,
     _tables: PhantomData<Tables>,
@@ -66,15 +165,20 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
         let batch_size =
             i64::try_from(batch_size.max(1)).classify::<SnapshotIntegerOutOfRange>()?;
         Ok(Self {
-            last_sequence: 0,
+            window: None,
             commit_head: 0,
             seen_groups: HashMap::new(),
             buffer: VecDeque::new(),
-            exhausted: false,
             until_recorded_at,
             batch_size,
             _tables: PhantomData,
         })
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(SequenceWindow::is_exhausted)
     }
 
     /// Peek at the next commit-ordered event, fetching the next page if needed.
@@ -82,7 +186,7 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
         &mut self,
         conn: &mut sqlx::PgConnection,
     ) -> Result<Option<&SnapshotEvent<CommitSequence>>, ObixFault> {
-        while self.buffer.is_empty() && !self.exhausted {
+        while self.buffer.is_empty() && !self.is_exhausted() {
             self.refill(conn).await?;
         }
         Ok(self.buffer.front())
@@ -102,27 +206,52 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
         Ok(self.pop())
     }
 
-    fn apply_page(
+    fn collect_page(
         &mut self,
-        order_rows: Vec<(i64, i64)>,
-        mut group_members: HashMap<i64, Vec<CommitMemberRow>>,
-    ) {
-        for (sequence, commit_xid) in order_rows {
+        batch_rows: Vec<RawCommitDbRow>,
+    ) -> (Vec<i64>, HashMap<i64, Vec<CommitMemberRow>>) {
+        let mut wanted_groups = Vec::new();
+        let mut wanted_set = HashSet::new();
+        let mut group_members: HashMap<i64, Vec<CommitMemberRow>> = HashMap::new();
+
+        for (sequence, commit_xid, recorded_at, payload_json, event_context_json) in batch_rows {
             if let Some(&group_max) = self.seen_groups.get(&commit_xid) {
                 if sequence >= group_max {
                     self.seen_groups.remove(&commit_xid);
                 }
                 continue;
             }
-            let Some(members) = group_members.remove(&commit_xid) else {
+            if wanted_set.insert(commit_xid) {
+                wanted_groups.push(commit_xid);
+            }
+            group_members
+                .entry(commit_xid)
+                .or_default()
+                .push(CommitMemberRow {
+                    sequence,
+                    recorded_at,
+                    payload_json,
+                    event_context_json,
+                });
+        }
+
+        (wanted_groups, group_members)
+    }
+
+    fn emit_groups(
+        &mut self,
+        batch_end: i64,
+        wanted_groups: Vec<i64>,
+        mut group_members: HashMap<i64, Vec<CommitMemberRow>>,
+    ) {
+        for commit_xid in wanted_groups {
+            let Some(mut members) = group_members.remove(&commit_xid) else {
                 continue;
             };
-            let group_max = members
-                .iter()
-                .map(|member| member.sequence)
-                .max()
-                .unwrap_or(sequence);
-            if group_max > sequence {
+            members.sort_unstable_by_key(|member| member.sequence);
+            if let Some(group_max) = members.last().map(|member| member.sequence)
+                && group_max > batch_end
+            {
                 self.seen_groups.insert(commit_xid, group_max);
             }
             for member in members {
@@ -137,10 +266,43 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
         }
     }
 
-    async fn refill(&mut self, conn: &mut sqlx::PgConnection) -> Result<(), ObixFault> {
+    async fn fetch_next_batch(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Vec<RawCommitDbRow>, ObixFault> {
         let table = Tables::persistent_outbox_events_table();
-        let order_sql = format!(
-            r#"SELECT sequence, commit_xid
+        let window = ensure_window(&mut self.window, conn, table, self.batch_size).await?;
+        let Some((window_start, window_end)) = window.next_bounds() else {
+            return Ok(Vec::new());
+        };
+
+        let bounded_sql = format!(
+            r#"SELECT sequence, commit_xid, recorded_at, payload::text, event_context::text
+               FROM {table}
+               WHERE sequence > $1
+                 AND sequence <= $2
+                 AND payload IS NOT NULL
+                 AND ($3::timestamptz IS NULL OR recorded_at <= $3)
+               ORDER BY sequence ASC"#
+        );
+        let rows = sqlx::query_as::<_, RawCommitDbRow>(sqlx::AssertSqlSafe(bounded_sql))
+            .bind(window_start)
+            .bind(window_end)
+            .bind(self.until_recorded_at)
+            .fetch_all(&mut *conn)
+            .await?;
+
+        if !rows.is_empty() {
+            window.advance_bounded(window_end);
+            return Ok(rows);
+        }
+
+        if !window.should_fallback_after_empty(window_end) {
+            return Ok(Vec::new());
+        }
+
+        let unbounded_sql = format!(
+            r#"SELECT sequence, commit_xid, recorded_at, payload::text, event_context::text
                FROM {table}
                WHERE sequence > $1
                  AND payload IS NOT NULL
@@ -148,62 +310,48 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
                ORDER BY sequence ASC
                LIMIT $3"#
         );
-        let order_rows = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(order_sql))
-            .bind(self.last_sequence)
+        let fallback = sqlx::query_as::<_, RawCommitDbRow>(sqlx::AssertSqlSafe(unbounded_sql))
+            .bind(window_end)
             .bind(self.until_recorded_at)
-            .bind(self.batch_size)
+            .bind(window.batch_size())
             .fetch_all(&mut *conn)
             .await?;
+        window.advance_fallback(fallback.last().map(|row| row.0), fallback.len())?;
+        Ok(fallback)
+    }
 
-        if order_rows.is_empty() {
-            self.exhausted = true;
+    async fn refill(&mut self, conn: &mut sqlx::PgConnection) -> Result<(), ObixFault> {
+        let batch_rows = self.fetch_next_batch(conn).await?;
+        if batch_rows.is_empty() {
             return Ok(());
         }
 
-        if let Some(&(last_seq, _)) = order_rows.last() {
-            self.last_sequence = last_seq;
-        }
-        if i64::try_from(order_rows.len()).classify::<SnapshotIntegerOutOfRange>()?
-            < self.batch_size
-        {
-            self.exhausted = true;
-        }
+        let batch_end = self
+            .window
+            .as_ref()
+            .map_or(0, SequenceWindow::last_sequence);
+        let (wanted_groups, mut group_members) = self.collect_page(batch_rows);
 
-        let mut wanted_groups = Vec::new();
-        let mut wanted_set = HashSet::new();
-        let mut floor: Option<i64> = None;
-        for &(sequence, commit_xid) in &order_rows {
-            if self.seen_groups.contains_key(&commit_xid) {
-                continue;
-            }
-            if wanted_set.insert(commit_xid) {
-                wanted_groups.push(commit_xid);
-                floor.get_or_insert(sequence);
-            }
-        }
-
-        let mut group_members: HashMap<i64, Vec<CommitMemberRow>> = HashMap::new();
-        if let Some(floor_seq) = floor {
-            let member_sql = format!(
+        if !self.is_exhausted() && !wanted_groups.is_empty() {
+            let table = Tables::persistent_outbox_events_table();
+            let straggler_sql = format!(
                 r#"SELECT sequence, commit_xid, recorded_at, payload::text, event_context::text
                    FROM {table}
                    WHERE commit_xid = ANY($1)
-                     AND sequence >= $2
+                     AND sequence > $2
                      AND payload IS NOT NULL
-                     AND ($3::timestamptz IS NULL OR recorded_at <= $3)
-                   ORDER BY sequence ASC"#
+                     AND ($3::timestamptz IS NULL OR recorded_at <= $3)"#
             );
-            let member_rows =
-                sqlx::query_as::<_, (i64, i64, DateTime<Utc>, String, Option<String>)>(
-                    sqlx::AssertSqlSafe(member_sql),
-                )
-                .bind(&wanted_groups)
-                .bind(floor_seq)
-                .bind(self.until_recorded_at)
-                .fetch_all(&mut *conn)
-                .await?;
+            let straggler_rows =
+                sqlx::query_as::<_, RawCommitDbRow>(sqlx::AssertSqlSafe(straggler_sql))
+                    .bind(&wanted_groups)
+                    .bind(batch_end)
+                    .bind(self.until_recorded_at)
+                    .fetch_all(&mut *conn)
+                    .await?;
 
-            for (sequence, commit_xid, recorded_at, payload_json, event_context_json) in member_rows
+            for (sequence, commit_xid, recorded_at, payload_json, event_context_json) in
+                straggler_rows
             {
                 group_members
                     .entry(commit_xid)
@@ -217,7 +365,7 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
             }
         }
 
-        self.apply_page(order_rows, group_members);
+        self.emit_groups(batch_end, wanted_groups, group_members);
         Ok(())
     }
 }
@@ -225,9 +373,8 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
 /// Read-only cursor streaming payload-bearing rows from
 /// `Tables::persistent_outbox_events_table()` in [`InsertOrder`](super::InsertOrder).
 pub struct InsertOrderSnapshotCursor<Tables = DefaultMailboxTables> {
-    last_sequence: i64,
+    window: Option<SequenceWindow>,
     buffer: VecDeque<SnapshotEvent<EventSequence>>,
-    exhausted: bool,
     until_recorded_at: Option<DateTime<Utc>>,
     batch_size: i64,
     _tables: PhantomData<Tables>,
@@ -241,13 +388,18 @@ impl<Tables: MailboxTables> InsertOrderSnapshotCursor<Tables> {
         let batch_size =
             i64::try_from(batch_size.max(1)).classify::<SnapshotIntegerOutOfRange>()?;
         Ok(Self {
-            last_sequence: 0,
+            window: None,
             buffer: VecDeque::new(),
-            exhausted: false,
             until_recorded_at,
             batch_size,
             _tables: PhantomData,
         })
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(SequenceWindow::is_exhausted)
     }
 
     /// Peek at the next insert-ordered event, fetching the next page if needed.
@@ -255,7 +407,7 @@ impl<Tables: MailboxTables> InsertOrderSnapshotCursor<Tables> {
         &mut self,
         conn: &mut sqlx::PgConnection,
     ) -> Result<Option<&SnapshotEvent<EventSequence>>, ObixFault> {
-        if self.buffer.is_empty() && !self.exhausted {
+        while self.buffer.is_empty() && !self.is_exhausted() {
             self.refill(conn).await?;
         }
         Ok(self.buffer.front())
@@ -277,35 +429,53 @@ impl<Tables: MailboxTables> InsertOrderSnapshotCursor<Tables> {
 
     async fn refill(&mut self, conn: &mut sqlx::PgConnection) -> Result<(), ObixFault> {
         let table = Tables::persistent_outbox_events_table();
-        let sql = format!(
+        let window = ensure_window(&mut self.window, conn, table, self.batch_size).await?;
+        let Some((window_start, window_end)) = window.next_bounds() else {
+            return Ok(());
+        };
+
+        let bounded_sql = format!(
             r#"SELECT sequence, recorded_at, payload::text, event_context::text
                FROM {table}
                WHERE sequence > $1
+                 AND sequence <= $2
                  AND payload IS NOT NULL
-                 AND ($2::timestamptz IS NULL OR recorded_at <= $2)
-               ORDER BY sequence ASC
-               LIMIT $3"#
+                 AND ($3::timestamptz IS NULL OR recorded_at <= $3)
+               ORDER BY sequence ASC"#
         );
-        let rows = sqlx::query_as::<_, (i64, DateTime<Utc>, String, Option<String>)>(
-            sqlx::AssertSqlSafe(sql),
-        )
-        .bind(self.last_sequence)
-        .bind(self.until_recorded_at)
-        .bind(self.batch_size)
-        .fetch_all(&mut *conn)
-        .await?;
+        let rows = sqlx::query_as::<_, RawInsertDbRow>(sqlx::AssertSqlSafe(bounded_sql))
+            .bind(window_start)
+            .bind(window_end)
+            .bind(self.until_recorded_at)
+            .fetch_all(&mut *conn)
+            .await?;
 
-        if rows.is_empty() {
-            self.exhausted = true;
+        let batch_rows = if !rows.is_empty() {
+            window.advance_bounded(window_end);
+            rows
+        } else if !window.should_fallback_after_empty(window_end) {
             return Ok(());
-        }
-        if let Some(&(last_seq, _, _, _)) = rows.last() {
-            self.last_sequence = last_seq;
-        }
-        if i64::try_from(rows.len()).classify::<SnapshotIntegerOutOfRange>()? < self.batch_size {
-            self.exhausted = true;
-        }
-        for (sequence, recorded_at, payload_json, event_context_json) in rows {
+        } else {
+            let unbounded_sql = format!(
+                r#"SELECT sequence, recorded_at, payload::text, event_context::text
+                   FROM {table}
+                   WHERE sequence > $1
+                     AND payload IS NOT NULL
+                     AND ($2::timestamptz IS NULL OR recorded_at <= $2)
+                   ORDER BY sequence ASC
+                   LIMIT $3"#
+            );
+            let fallback = sqlx::query_as::<_, RawInsertDbRow>(sqlx::AssertSqlSafe(unbounded_sql))
+                .bind(window_end)
+                .bind(self.until_recorded_at)
+                .bind(window.batch_size())
+                .fetch_all(&mut *conn)
+                .await?;
+            window.advance_fallback(fallback.last().map(|row| row.0), fallback.len())?;
+            fallback
+        };
+
+        for (sequence, recorded_at, payload_json, event_context_json) in batch_rows {
             let position = u64::try_from(sequence).classify::<SnapshotIntegerOutOfRange>()?;
             self.buffer.push_back(SnapshotEvent {
                 position: EventSequence::from(position),
@@ -323,51 +493,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sequence_window_bounds_clamps_and_handles_fallback_exhaustion() {
+        let mut empty = SequenceWindow::new(None, 10);
+        assert!(empty.is_exhausted());
+        assert_eq!(empty.next_bounds(), None);
+
+        let mut win = SequenceWindow::new(Some(10), 4);
+        assert_eq!(win.next_bounds(), Some((0, 4)));
+        win.advance_bounded(4);
+        assert!(!win.is_exhausted());
+
+        assert_eq!(win.next_bounds(), Some((4, 8)));
+        assert!(win.should_fallback_after_empty(8));
+        win.advance_fallback(Some(9), 1).unwrap();
+        assert!(win.is_exhausted());
+        assert_eq!(win.last_sequence(), 9);
+        assert_eq!(win.next_bounds(), None);
+
+        let mut max_win = SequenceWindow::new(Some(i64::MAX), 4);
+        max_win.advance_bounded(i64::MAX - 2);
+        assert_eq!(max_win.next_bounds(), Some((i64::MAX - 2, i64::MAX)));
+        assert!(!max_win.should_fallback_after_empty(i64::MAX));
+        assert!(max_win.is_exhausted());
+    }
+
+    #[test]
     fn commit_cursor_groups_straddling_transactions_contiguously_without_duplicates() {
         let mut cursor = CommitOrderSnapshotCursor::<DefaultMailboxTables>::try_new(2, None)
             .expect("valid batch size");
         let t0: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
 
-        let mut page1_members: HashMap<i64, Vec<CommitMemberRow>> = HashMap::new();
-        page1_members.insert(
-            100,
-            vec![
-                CommitMemberRow {
-                    sequence: 1,
-                    recorded_at: t0,
-                    payload_json: r#"{"n":1}"#.into(),
-                    event_context_json: None,
-                },
-                CommitMemberRow {
-                    sequence: 4,
-                    recorded_at: t0,
-                    payload_json: r#"{"n":4}"#.into(),
-                    event_context_json: Some(r#"{"actor":"a"}"#.into()),
-                },
-            ],
-        );
-        page1_members.insert(
-            200,
-            vec![CommitMemberRow {
-                sequence: 2,
-                recorded_at: t0,
-                payload_json: r#"{"n":2}"#.into(),
-                event_context_json: None,
-            }],
-        );
-        cursor.apply_page(vec![(1, 100), (2, 200)], page1_members);
+        let (wanted1, mut members1) = cursor.collect_page(vec![
+            (1, 100, t0, r#"{"n":1}"#.into(), None),
+            (2, 200, t0, r#"{"n":2}"#.into(), None),
+        ]);
+        members1.entry(100).or_default().push(CommitMemberRow {
+            sequence: 5,
+            recorded_at: t0,
+            payload_json: r#"{"n":5}"#.into(),
+            event_context_json: None,
+        });
+        members1.entry(100).or_default().push(CommitMemberRow {
+            sequence: 4,
+            recorded_at: t0,
+            payload_json: r#"{"n":4}"#.into(),
+            event_context_json: Some(r#"{"actor":"a"}"#.into()),
+        });
+        cursor.emit_groups(2, wanted1, members1);
 
-        let mut page2_members: HashMap<i64, Vec<CommitMemberRow>> = HashMap::new();
-        page2_members.insert(
-            300,
-            vec![CommitMemberRow {
-                sequence: 3,
-                recorded_at: t0,
-                payload_json: r#"{"n":3}"#.into(),
-                event_context_json: None,
-            }],
-        );
-        cursor.apply_page(vec![(3, 300), (4, 100)], page2_members);
+        let (wanted2, members2) = cursor.collect_page(vec![
+            (3, 300, t0, r#"{"n":3}"#.into(), None),
+            (
+                4,
+                100,
+                t0,
+                r#"{"n":4}"#.into(),
+                Some(r#"{"actor":"a"}"#.into()),
+            ),
+        ]);
+        cursor.emit_groups(4, wanted2, members2);
+        assert_eq!(cursor.seen_groups.get(&100), Some(&5));
+
+        let (wanted3, members3) =
+            cursor.collect_page(vec![(5, 100, t0, r#"{"n":5}"#.into(), None)]);
+        cursor.emit_groups(5, wanted3, members3);
 
         assert!(cursor.seen_groups.is_empty());
 
@@ -385,8 +574,9 @@ mod tests {
             vec![
                 (1, r#"{"n":1}"#.into(), None),
                 (2, r#"{"n":4}"#.into(), Some(r#"{"actor":"a"}"#.into())),
-                (3, r#"{"n":2}"#.into(), None),
-                (4, r#"{"n":3}"#.into(), None),
+                (3, r#"{"n":5}"#.into(), None),
+                (4, r#"{"n":2}"#.into(), None),
+                (5, r#"{"n":3}"#.into(), None),
             ]
         );
     }
