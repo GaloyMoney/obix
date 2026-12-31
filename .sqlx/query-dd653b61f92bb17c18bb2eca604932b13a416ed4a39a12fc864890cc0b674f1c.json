@@ -6,17 +6,30 @@
       {
         "ordinal": 0,
         "name": "sequence!: i64",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "sequence"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "commit_xid",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "persistent_outbox_events",
+            "name": "commit_xid"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "has_payload!",
-        "type_info": "Bool"
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
