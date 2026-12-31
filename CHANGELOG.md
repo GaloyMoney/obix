@@ -1,3 +1,11 @@
+# [obix release v0.22.8](https://github.com/GaloyMoney/obix/releases/tag/0.22.8)
+
+
+
+### Miscellaneous Tasks
+
+- Bump es-entity to 0.25.0 and job to 0.22.5 (#226)
+
 # [obix release v0.22.7](https://github.com/GaloyMoney/obix/releases/tag/0.22.7)
 
 
