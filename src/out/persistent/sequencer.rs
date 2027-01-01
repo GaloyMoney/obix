@@ -6,6 +6,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::Instrument;
 
 use std::collections::HashMap;
+use std::ops::Bound;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -98,7 +99,14 @@ enum Sink<P>
 where
     P: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
-    Live(broadcast::Sender<CommitTransport<P>>),
+    Live {
+        sender: broadcast::Sender<CommitTransport<P>>,
+        /// Bounded contiguous suffix of commit-ordered deliveries emitted by
+        /// this process's live fold, cloned in O(1) to serve lagging
+        /// subscribers from memory without re-folding Postgres.
+        cache: imbl::OrdMap<CommitSequence, CommitTransport<P>>,
+        cache_size: usize,
+    },
     /// One backfill request: positions in `(after, until]`, then the
     /// consumer's listener takes over from the broadcast.
     Backfill {
@@ -115,7 +123,21 @@ where
     /// Emit one positioned delivery. `false` means the fold should stop.
     async fn emit(&mut self, delivery: CommitTransport<P>) -> bool {
         match self {
-            Self::Live(sender) => {
+            Self::Live {
+                sender,
+                cache,
+                cache_size,
+            } => {
+                if *cache_size > 0 {
+                    cache.insert(delivery.position(), delivery.clone());
+                    while cache.len() > *cache_size {
+                        if let Some(min_key) = cache.get_min().map(|(k, _)| *k) {
+                            cache.remove(&min_key);
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 let _ = sender.send(delivery);
                 true
             }
@@ -131,15 +153,22 @@ where
     /// Which fold this sink belongs to, as a static label for spans.
     fn kind(&self) -> &'static str {
         match self {
-            Self::Live(_) => "live",
+            Self::Live { .. } => "live",
             Self::Backfill { .. } => "backfill",
         }
     }
 
     fn finished(&self, head: CommitSequence) -> bool {
         match self {
-            Self::Live(_) => false,
+            Self::Live { .. } => false,
             Self::Backfill { until, .. } => head >= *until,
+        }
+    }
+
+    fn cache_snapshot(&self) -> imbl::OrdMap<CommitSequence, CommitTransport<P>> {
+        match self {
+            Self::Live { cache, .. } => cache.clone(),
+            Self::Backfill { .. } => imbl::OrdMap::new(),
         }
     }
 }
@@ -360,7 +389,7 @@ where
     fn checkpoint(&mut self, sequence: EventSequence) {
         self.groups_since_checkpoint = 0;
         self.last_checkpoint = tokio::time::Instant::now();
-        if !matches!(self.sink, Sink::Live(_)) {
+        if !matches!(self.sink, Sink::Live { .. }) {
             return;
         }
         let checkpoint = CommitCheckpoint {
@@ -601,10 +630,83 @@ where
     }
 }
 
-/// Serve one commit-lane backfill by re-folding from the nearest checkpoint at
-/// or below `after`, which reproduces the same numbering.
+/// How a commit-lane backfill splits `(after, until]` between Postgres refold
+/// and the in-memory commit-lane cache snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackfillPlan {
+    /// `after >= until`: nothing owed.
+    Empty,
+    /// Every position in `(after, until]` is present in the cache snapshot.
+    CacheOnly,
+    /// Refold `(after, refold_until]` from Postgres, then stream
+    /// `(refold_until, until]` from the cache snapshot.
+    RefoldThenCache { refold_until: CommitSequence },
+    /// Cache does not cover any tail up to `until`; refold all of `(after, until]`.
+    RefoldOnly,
+}
+
+fn plan_backfill(
+    after: CommitSequence,
+    until: CommitSequence,
+    cache_min: Option<CommitSequence>,
+    cache_max: Option<CommitSequence>,
+) -> BackfillPlan {
+    if after >= until {
+        return BackfillPlan::Empty;
+    }
+    let Some((min, max)) = cache_min.zip(cache_max) else {
+        return BackfillPlan::RefoldOnly;
+    };
+    if max < until || min > until {
+        return BackfillPlan::RefoldOnly;
+    }
+    let first_needed = after.next();
+    if min <= first_needed {
+        BackfillPlan::CacheOnly
+    } else {
+        BackfillPlan::RefoldThenCache {
+            refold_until: min.prev(),
+        }
+    }
+}
+
+/// Deliver contiguous cached positions in `(after, until]` into `sender`.
+/// Returns `(delivered_count, completed_through_until)`.
+async fn drain_cache<P>(
+    cache_snapshot: &imbl::OrdMap<CommitSequence, CommitTransport<P>>,
+    after: CommitSequence,
+    until: CommitSequence,
+    sender: &mpsc::Sender<CommitTransport<P>>,
+) -> (u64, &'static str)
+where
+    P: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    let mut expected = after.next();
+    let mut delivered = 0u64;
+    for (pos, delivery) in cache_snapshot.range((Bound::Excluded(after), Bound::Included(until))) {
+        if *pos != expected {
+            return (delivered, "cache_gap");
+        }
+        if sender.send(delivery.clone()).await.is_err() {
+            return (delivered, "consumer_gone");
+        }
+        delivered += 1;
+        expected = expected.next();
+    }
+    let outcome = if expected > until {
+        "reached_until"
+    } else {
+        "cache_short"
+    };
+    (delivered, outcome)
+}
+
+/// Serve one commit-lane backfill: straight from the O(1) in-memory cache
+/// snapshot when it covers `(after, until]`, or by re-folding from the nearest
+/// checkpoint at or below `after` for any uncached prefix.
 async fn serve_commit_backfill<P, Tables>(
     source: BackfillSource<P, Tables>,
+    cache_snapshot: imbl::OrdMap<CommitSequence, CommitTransport<P>>,
     after: CommitSequence,
     until: CommitSequence,
     sender: mpsc::Sender<CommitTransport<P>>,
@@ -612,6 +714,30 @@ async fn serve_commit_backfill<P, Tables>(
     P: Serialize + DeserializeOwned + Send + Sync + 'static + Unpin,
     Tables: MailboxTables,
 {
+    let plan = plan_backfill(
+        after,
+        until,
+        cache_snapshot.get_min().map(|(k, _)| *k),
+        cache_snapshot.get_max().map(|(k, _)| *k),
+    );
+    let refold_until = match plan {
+        BackfillPlan::Empty => return,
+        BackfillPlan::CacheOnly => {
+            let serving = std::time::Instant::now();
+            let (delivered, outcome) = drain_cache(&cache_snapshot, after, until, &sender).await;
+            record_backfill_cache_hit(
+                u64::from(after),
+                u64::from(until),
+                delivered,
+                serving.elapsed().as_millis() as u64,
+                outcome,
+            );
+            return;
+        }
+        BackfillPlan::RefoldThenCache { refold_until } => refold_until,
+        BackfillPlan::RefoldOnly => until,
+    };
+
     let seed = match Tables::load_commit_checkpoint_for(&source.pool, after).await {
         Ok(seed) => seed,
         Err(error) => {
@@ -624,15 +750,27 @@ async fn serve_commit_backfill<P, Tables>(
     record_backfill_started(u64::from(after), u64::from(from), u64::from(seed.head));
     let serving = std::time::Instant::now();
 
-    let report = refold(&source, seed, after, until, sender).await;
+    let report = refold(&source, seed, after, refold_until, sender.clone()).await;
     record_backfill_finished(
         u64::from(after),
-        u64::from(until),
+        u64::from(refold_until),
         u64::from(from),
         report.rows,
         serving.elapsed().as_millis() as u64,
         report.outcome,
     );
+
+    if matches!(plan, BackfillPlan::RefoldThenCache { .. }) && report.outcome == "reached_until" {
+        let cache_serving = std::time::Instant::now();
+        let (delivered, outcome) = drain_cache(&cache_snapshot, refold_until, until, &sender).await;
+        record_backfill_cache_hit(
+            u64::from(refold_until),
+            u64::from(until),
+            delivered,
+            cache_serving.elapsed().as_millis() as u64,
+            outcome,
+        );
+    }
 }
 
 /// Wait for one delivery, then take whatever else is already buffered, up to
@@ -657,10 +795,12 @@ where
 
 /// Start this process's sequencer, resuming from the newest checkpoint or from
 /// the beginning of the stream when there is none.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn<P, Tables>(
     pool: &sqlx::PgPool,
     cache: Arc<PersistentOutboxEventCache<P, Tables>>,
     buffer_size: usize,
+    cache_size: usize,
     page: usize,
     checkpoint_every: usize,
     checkpoint_interval: std::time::Duration,
@@ -706,7 +846,11 @@ where
         head,
         commit_head: Some(commit_head.clone()),
         fold_position: Some(fold_position.clone()),
-        sink: Sink::Live(commit_sender.clone()),
+        sink: Sink::Live {
+            sender: commit_sender.clone(),
+            cache: imbl::OrdMap::new(),
+            cache_size,
+        },
         seen,
         checkpoint_every: checkpoint_every.max(1),
         checkpoint_interval,
@@ -722,13 +866,16 @@ where
                     match request {
                         Some((after, sender)) => {
                             // Sampled here, not in the task: the hand-off point
-                            // is the head as of the request, so an advancing
-                            // fold cannot outrun the backfill forever.
+                            // and the O(1) cache snapshot come from the exact
+                            // same fold state, so an advancing fold cannot
+                            // outrun the backfill forever.
                             let until = CommitSequence::from(
                                 backfill_head.load(Ordering::Acquire),
                             );
+                            let cache_snapshot = sequencer.sink.cache_snapshot();
                             tokio::spawn(serve_commit_backfill::<P, Tables>(
                                 backfill_source.clone(),
+                                cache_snapshot,
                                 after,
                                 until,
                                 sender,
@@ -802,6 +949,27 @@ fn record_backfill_started(after: u64, from_sequence: u64, from_commit_seq: u64)
 /// `outcome` says how the re-fold ended: `reached_until`, `consumer_gone` (the
 /// sink's receiver hung up) or `stream_ended` (the input ended). Only the
 /// first is a complete backfill.
+#[tracing::instrument(
+    name = "obix.sequencer.backfill_cache_hit",
+    level = "info",
+    skip_all,
+    fields(
+        after = after,
+        until = until,
+        delivered = delivered,
+        elapsed_ms = elapsed_ms,
+        outcome = outcome,
+    ),
+)]
+fn record_backfill_cache_hit(
+    after: u64,
+    until: u64,
+    delivered: u64,
+    elapsed_ms: u64,
+    outcome: &'static str,
+) {
+}
+
 #[tracing::instrument(
     name = "obix.sequencer.backfill_finished",
     level = "info",
@@ -961,5 +1129,46 @@ mod tests {
         assert_eq!(contiguous_run(EventSequence::from(10), &page), 1);
         let page = [row(11), row(13), row(12)];
         assert_eq!(contiguous_run(EventSequence::from(10), &page), 1);
+    }
+
+    #[test]
+    fn plan_backfill_splits_cache_and_refold_ranges() {
+        let cs = CommitSequence::from;
+        assert_eq!(
+            plan_backfill(cs(10), cs(10), Some(cs(1)), Some(cs(10))),
+            BackfillPlan::Empty
+        );
+        assert_eq!(
+            plan_backfill(cs(12), cs(10), Some(cs(1)), Some(cs(10))),
+            BackfillPlan::Empty
+        );
+        assert_eq!(
+            plan_backfill(cs(5), cs(10), None, None),
+            BackfillPlan::RefoldOnly
+        );
+        assert_eq!(
+            plan_backfill(cs(5), cs(10), Some(cs(1)), Some(cs(9))),
+            BackfillPlan::RefoldOnly
+        );
+        assert_eq!(
+            plan_backfill(cs(0), cs(10), Some(cs(1)), Some(cs(10))),
+            BackfillPlan::CacheOnly
+        );
+        assert_eq!(
+            plan_backfill(cs(5), cs(10), Some(cs(6)), Some(cs(10))),
+            BackfillPlan::CacheOnly
+        );
+        assert_eq!(
+            plan_backfill(cs(0), cs(10), Some(cs(6)), Some(cs(10))),
+            BackfillPlan::RefoldThenCache {
+                refold_until: cs(5),
+            }
+        );
+        assert_eq!(
+            plan_backfill(cs(3), cs(10), Some(cs(6)), Some(cs(10))),
+            BackfillPlan::RefoldThenCache {
+                refold_until: cs(5),
+            }
+        );
     }
 }

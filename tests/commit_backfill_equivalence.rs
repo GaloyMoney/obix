@@ -273,3 +273,56 @@ async fn dropping_the_subscriber_ends_the_backfill() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[file_serial]
+async fn live_cache_serves_full_and_partial_backfills_identically() -> anyhow::Result<()> {
+    let pool = init_pool().await?;
+    wipeout_outbox_tables(&pool).await?;
+
+    // Small cache (100 entries) against ~400+ committed events so we exercise
+    // both a full cache hit (tail inside the last 100) and a partial cache hit
+    // (prefix from DB refold stitched cleanly onto the cached suffix).
+    let cfg = MailboxConfig::builder()
+        .commit_lane(CommitLane::Enabled)
+        .commit_checkpoint_every(3)
+        .event_buffer_size(4096)
+        .event_cache_size(100)
+        .backfill_page_size(20)
+        .gap_fill_grace(Duration::from_millis(100))
+        .build();
+    let outbox = open(&pool, cfg).await?;
+    let mut live = outbox.listen_commit_ordered(CommitSequence::BEGIN)?;
+    let total = publish_data_set(&pool, &outbox).await?;
+    let reference = collect(&mut live, total).await?;
+    assert!(total > 150, "need more events than cache_size=100");
+
+    // Full cache hit: multiple concurrent listeners starting inside the last
+    // 100 positions all match the live reference row for row.
+    let cache_after = (total - 60) as i64;
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let expected = reference[cache_after as usize..].to_vec();
+        let mut listener =
+            outbox.listen_commit_ordered(CommitSequence::from(cache_after as u64))?;
+        handles.push(tokio::spawn(async move {
+            let rows = collect(&mut listener, expected.len()).await?;
+            assert_eq!(rows, expected);
+            anyhow::Ok(())
+        }));
+    }
+    for handle in handles {
+        handle.await??;
+    }
+
+    // Partial cache hit: starts before the 100-entry cache window, so it
+    // refolds the prefix from Postgres and streams the suffix from memory.
+    let partial_after = (total - 140) as i64;
+    let rows = replay(&outbox, partial_after, 140).await?;
+    assert_eq!(rows, reference[partial_after as usize..]);
+
+    // Full replay from BEGIN across the cache boundary.
+    let all = replay(&outbox, 0, total).await?;
+    assert_eq!(all, reference);
+    Ok(())
+}
