@@ -10,6 +10,7 @@ mod persist_events_hook;
 mod persistent;
 mod pg_notify;
 mod post_persist_hook;
+mod snapshot;
 mod subscription;
 
 use es_entity::errlanes::{Fail, lanes};
@@ -59,6 +60,10 @@ pub use partition::{PartitionMaintainerConfig, Partitions};
 use persistent::PersistentOutboxEventCache;
 pub use persistent::{CommitOrderedListener, LaneListener, PersistentOutboxListener};
 pub use post_persist_hook::PostPersistHook;
+pub use snapshot::{
+    CommitOrderSnapshotCursor, InsertOrderSnapshotCursor, ParallelCommitOrderSnapshotCursor,
+    PrefetchInsertOrderSnapshotCursor, SnapshotEvent, SnapshotId,
+};
 
 #[allow(dead_code)]
 pub struct Outbox<P, Tables = DefaultMailboxTables>
