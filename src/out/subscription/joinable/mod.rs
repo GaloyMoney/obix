@@ -157,7 +157,7 @@ pub struct JoinableSubscriberConfig {
     /// `"<job_type>.catch_up"`.
     pub job_type: JobType,
     /// Backoff for the tip when its handler errors. Default
-    /// [`RetrySettings::default`].
+    /// [`DEFAULT_RESIDENT_RETRY_SETTINGS`](crate::DEFAULT_RESIDENT_RETRY_SETTINGS).
     pub retry_settings: RetrySettings,
     /// Backstop on how many collected events may share one tip batch.
     /// Default 100.
@@ -187,7 +187,7 @@ impl JoinableSubscriberConfig {
     pub fn new(job_type: JobType) -> Self {
         Self {
             job_type,
-            retry_settings: RetrySettings::default(),
+            retry_settings: crate::DEFAULT_RESIDENT_RETRY_SETTINGS,
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             catch_up_max_batch_size: DEFAULT_MAX_BATCH_SIZE,
@@ -687,5 +687,37 @@ where
         self.cancel_in_op(&mut op).await?;
         op.commit().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tip_uses_resident_retry_defaults_and_catch_ups_use_job_default() {
+        let config = JoinableSubscriberConfig::new(JobType::new("joinable-retry-default"));
+        assert_eq!(
+            format!("{:?}", config.retry_settings),
+            format!("{:?}", crate::DEFAULT_RESIDENT_RETRY_SETTINGS)
+        );
+        assert_eq!(
+            format!("{:?}", config.catch_up_retry_settings),
+            format!("{:?}", RetrySettings::default())
+        );
+    }
+
+    #[test]
+    fn config_carries_overridden_retry_settings() {
+        let custom = RetrySettings {
+            attempt_reset_after_healthy_run: None,
+            ..RetrySettings::default()
+        };
+        let config = JoinableSubscriberConfig::new(JobType::new("joinable-retry-custom"))
+            .with_retry_settings(custom.clone());
+        assert_eq!(
+            format!("{:?}", config.retry_settings),
+            format!("{custom:?}")
+        );
     }
 }

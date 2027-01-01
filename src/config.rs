@@ -123,6 +123,39 @@ pub const DEFAULT_BACKFILL_READ_AHEAD: usize = 1;
 /// memory, in rows. See `MailboxConfig::forward_window`.
 pub const DEFAULT_FORWARD_WINDOW: usize = 65_536;
 
+/// Default [`job::RetrySettings`] for resident outbox subscribers
+/// ([`OutboxEventJobConfig`](crate::OutboxEventJobConfig),
+/// [`JoinableSubscriberConfig`](crate::JoinableSubscriberConfig)'s tip, and
+/// [`EphemeralSubscriberConfig`](crate::EphemeralSubscriberConfig)).
+///
+/// [`job::RetrySettings::default`] is tuned for finite jobs: a 1s..512s..6h
+/// backoff curve with a 1-hour healthy-run reset. For an always-on outbox
+/// listener under sustained load, occasional transient database deadlocks
+/// occurring more often than once an hour prevent the attempt counter from
+/// ever resetting, escalating retries into the fatal band and stalling the
+/// pipeline for tens of minutes to hours.
+///
+/// This curve keeps resident recovery fast while still escalating chronic
+/// failures loudly:
+/// - `transient_min = 1s`, `fatal_min = 8s`, `max = 30s`, `jitter_pct = 20`
+///   (1s, 2s, 4s on the transient `WARN` band, then 8s, 16s, 30s on the
+///   fatal `ERROR` band).
+/// - `attempt_reset_after_healthy_run = Some(60s)`: staying up for a minute
+///   forgives accumulated attempts back to `1`, while a deterministic
+///   poison-event failure fails in milliseconds and stays pinned at 30s on
+///   the fatal band until fixed.
+///
+/// Override per registration with `.with_retry_settings(...)`.
+pub const DEFAULT_RESIDENT_RETRY_SETTINGS: job::RetrySettings = job::RetrySettings {
+    backoff: job::Backoff::new(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(8),
+        std::time::Duration::from_secs(30),
+        20,
+    ),
+    attempt_reset_after_healthy_run: Some(std::time::Duration::from_secs(60)),
+};
+
 /// Whether this outbox runs the commit-ordered lane. Opt-in: the fold passes
 /// over every event, in every process that runs the outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -250,8 +283,10 @@ impl MailboxConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::DEFAULT_RESIDENT_RETRY_SETTINGS;
     use crate::out::CommitLaneDisabled;
     use es_entity::errlanes::{Fail, lanes};
+    use std::time::Duration;
 
     /// `CommitLaneDisabled` is the one rejected case the lane carrier can
     /// carry — a bare `?`/`.into()` must land it in the `Rejected` lane, not
@@ -260,5 +295,18 @@ mod tests {
     fn commit_lane_disabled_enters_the_lane_carrier_as_rejected() {
         let err: Fail<CommitLaneDisabled, lanes!(Transient, Fatal)> = CommitLaneDisabled.into();
         assert!(matches!(err, Fail::Rejected(CommitLaneDisabled)));
+    }
+
+    #[test]
+    fn default_resident_retry_settings_are_bounded_and_forgive_after_one_minute() {
+        let settings = DEFAULT_RESIDENT_RETRY_SETTINGS;
+        assert_eq!(settings.backoff.transient_min(), Duration::from_secs(1));
+        assert_eq!(settings.backoff.fatal_min(), Duration::from_secs(8));
+        assert_eq!(settings.backoff.max(), Duration::from_secs(30));
+        assert_eq!(settings.backoff.jitter_pct(), 20);
+        assert_eq!(
+            settings.attempt_reset_after_healthy_run,
+            Some(Duration::from_secs(60))
+        );
     }
 }
