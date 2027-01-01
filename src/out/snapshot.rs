@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     marker::PhantomData,
+    sync::Arc,
 };
 
 use chrono::{DateTime, Utc};
@@ -20,6 +21,7 @@ use crate::{
 };
 
 const PREFETCH_CHANNEL_CAPACITY: usize = 1;
+const XID_RANGE_GAP_THRESHOLD: i64 = 1_000_000;
 
 #[derive(Debug, errlanes::Classify)]
 #[classify(fatal(Invariant), from)]
@@ -205,6 +207,228 @@ async fn fetch_max_sequence(
     Ok(max_sequence)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartitionBounds {
+    min_seq: i64,
+    max_seq: i64,
+    min_xid: i64,
+    max_xid: i64,
+    is_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StragglerProbe {
+    min_xid: i64,
+    max_xid: i64,
+    min_seq_inclusive: i64,
+    max_seq_inclusive: Option<i64>,
+}
+
+fn quote_pg_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn commit_xid_ranges(xids: impl IntoIterator<Item = i64>) -> Vec<(i64, i64)> {
+    let mut sorted: Vec<i64> = xids.into_iter().collect();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut ranges = Vec::new();
+    let mut lo = sorted[0];
+    let mut hi = sorted[0];
+    for &xid in &sorted[1..] {
+        if xid.saturating_sub(hi) > XID_RANGE_GAP_THRESHOLD {
+            ranges.push((lo, hi));
+            lo = xid;
+        }
+        hi = xid;
+    }
+    ranges.push((lo, hi));
+    ranges
+}
+
+fn plan_straggler_probes(
+    partitions: &[PartitionBounds],
+    batch_end: i64,
+    xids: impl IntoIterator<Item = i64>,
+) -> Vec<StragglerProbe> {
+    if batch_end == i64::MAX {
+        return Vec::new();
+    }
+    let ranges = commit_xid_ranges(xids);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let next_seq = batch_end.saturating_add(1);
+    if partitions.is_empty() {
+        return ranges
+            .into_iter()
+            .map(|(min_xid, max_xid)| StragglerProbe {
+                min_xid,
+                max_xid,
+                min_seq_inclusive: next_seq,
+                max_seq_inclusive: None,
+            })
+            .collect();
+    }
+
+    let mut probes = Vec::new();
+    for (lo, hi) in ranges {
+        let mut default_range: Option<(i64, i64)> = None;
+        for part in partitions {
+            if part.max_seq <= batch_end || part.min_xid > hi || part.max_xid < lo {
+                continue;
+            }
+            let clipped_lo = lo.max(part.min_xid);
+            let clipped_hi = hi.min(part.max_xid);
+            if part.is_default {
+                default_range = Some(match default_range {
+                    Some((cur_lo, cur_hi)) => (cur_lo.min(clipped_lo), cur_hi.max(clipped_hi)),
+                    None => (clipped_lo, clipped_hi),
+                });
+            } else {
+                probes.push(StragglerProbe {
+                    min_xid: clipped_lo,
+                    max_xid: clipped_hi,
+                    min_seq_inclusive: next_seq.max(part.min_seq),
+                    max_seq_inclusive: Some(part.max_seq),
+                });
+            }
+        }
+        if let Some((def_lo, def_hi)) = default_range {
+            probes.push(StragglerProbe {
+                min_xid: def_lo,
+                max_xid: def_hi,
+                min_seq_inclusive: next_seq,
+                max_seq_inclusive: None,
+            });
+        }
+    }
+    probes
+}
+
+async fn load_partition_bounds(
+    conn: &mut sqlx::PgConnection,
+    table: &str,
+) -> Result<Vec<PartitionBounds>, ObixFault> {
+    let entries = sqlx::query_as::<_, (String, String, bool)>(
+        r#"SELECT n.nspname,
+                  c.relname,
+                  COALESCE(pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', false) AS is_default
+           FROM pg_inherits i
+           JOIN pg_class c ON c.oid = i.inhrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE i.inhparent = to_regclass($1)
+             AND c.relispartition
+           ORDER BY c.oid"#,
+    )
+    .bind(table)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut bounds = Vec::with_capacity(entries.len());
+    for (schema, relname, is_default) in entries {
+        let qualified = format!("{}.{}", quote_pg_ident(&schema), quote_pg_ident(&relname));
+        let sql = format!(
+            "SELECT (SELECT MIN(sequence) FROM {qualified}), \
+                    (SELECT MAX(sequence) FROM {qualified}), \
+                    (SELECT MIN(commit_xid) FROM {qualified}), \
+                    (SELECT MAX(commit_xid) FROM {qualified})"
+        );
+        let (min_seq, max_seq, min_xid, max_xid) = sqlx::query_as::<
+            _,
+            (Option<i64>, Option<i64>, Option<i64>, Option<i64>),
+        >(sqlx::AssertSqlSafe(sql))
+        .persistent(false)
+        .fetch_one(&mut *conn)
+        .await?;
+        if let (Some(min_seq), Some(max_seq), Some(min_xid), Some(max_xid)) =
+            (min_seq, max_seq, min_xid, max_xid)
+        {
+            bounds.push(PartitionBounds {
+                min_seq,
+                max_seq,
+                min_xid,
+                max_xid,
+                is_default,
+            });
+        }
+    }
+    Ok(bounds)
+}
+
+async fn fetch_commit_stragglers(
+    conn: &mut sqlx::PgConnection,
+    table: &str,
+    partitions: &[PartitionBounds],
+    batch_end: i64,
+    wanted_set: &HashSet<i64>,
+    until_recorded_at: Option<DateTime<Utc>>,
+) -> Result<Vec<RawCommitDbRow>, ObixFault> {
+    let probes = plan_straggler_probes(partitions, batch_end, wanted_set.iter().copied());
+    if probes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bounded_sql = format!(
+        r#"SELECT sequence, commit_xid, recorded_at, payload::text, event_context::text
+           FROM {table}
+           WHERE commit_xid >= $1
+             AND commit_xid <= $2
+             AND sequence >= $3
+             AND sequence <= $4
+             AND payload IS NOT NULL
+             AND ($5::timestamptz IS NULL OR recorded_at <= $5)"#
+    );
+    let unbounded_sql = format!(
+        r#"SELECT sequence, commit_xid, recorded_at, payload::text, event_context::text
+           FROM {table}
+           WHERE commit_xid >= $1
+             AND commit_xid <= $2
+             AND sequence >= $3
+             AND payload IS NOT NULL
+             AND ($4::timestamptz IS NULL OR recorded_at <= $4)"#
+    );
+    let dedup_sequences = probes.len() > 1;
+    let mut seen_sequences = HashSet::new();
+    let mut stragglers = Vec::new();
+    for probe in probes {
+        let rows = match probe.max_seq_inclusive {
+            Some(max_seq) => {
+                sqlx::query_as::<_, RawCommitDbRow>(sqlx::AssertSqlSafe(bounded_sql.as_str()))
+                    .persistent(false)
+                    .bind(probe.min_xid)
+                    .bind(probe.max_xid)
+                    .bind(probe.min_seq_inclusive)
+                    .bind(max_seq)
+                    .bind(until_recorded_at)
+                    .fetch_all(&mut *conn)
+                    .await?
+            }
+            None => {
+                sqlx::query_as::<_, RawCommitDbRow>(sqlx::AssertSqlSafe(unbounded_sql.as_str()))
+                    .persistent(false)
+                    .bind(probe.min_xid)
+                    .bind(probe.max_xid)
+                    .bind(probe.min_seq_inclusive)
+                    .bind(until_recorded_at)
+                    .fetch_all(&mut *conn)
+                    .await?
+            }
+        };
+        for row in rows {
+            if !wanted_set.contains(&row.1) {
+                continue;
+            }
+            if dedup_sequences && !seen_sequences.insert(row.0) {
+                continue;
+            }
+            stragglers.push(row);
+        }
+    }
+    Ok(stragglers)
+}
+
 async fn ensure_window<'a>(
     window: &'a mut Option<SequenceWindow>,
     conn: &mut sqlx::PgConnection,
@@ -228,6 +452,7 @@ async fn ensure_window<'a>(
 /// strictly through the caller's `&mut sqlx::PgConnection`.
 pub struct CommitOrderSnapshotCursor<Tables = DefaultMailboxTables> {
     window: Option<SequenceWindow>,
+    partitions: Option<Vec<PartitionBounds>>,
     commit_head: u64,
     seen_groups: HashMap<i64, i64>,
     buffer: VecDeque<SnapshotEvent<CommitSequence>>,
@@ -245,6 +470,7 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
             i64::try_from(batch_size.max(1)).classify::<SnapshotIntegerOutOfRange>()?;
         Ok(Self {
             window: None,
+            partitions: None,
             commit_head: 0,
             seen_groups: HashMap::new(),
             buffer: VecDeque::new(),
@@ -293,7 +519,7 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
     fn collect_page(
         &mut self,
         batch_rows: Vec<RawCommitDbRow>,
-    ) -> (Vec<i64>, HashMap<i64, Vec<CommitMemberRow>>) {
+    ) -> (Vec<i64>, HashSet<i64>, HashMap<i64, Vec<CommitMemberRow>>) {
         let mut wanted_groups = Vec::new();
         let mut wanted_set = HashSet::new();
         let mut group_members: HashMap<i64, Vec<CommitMemberRow>> = HashMap::new();
@@ -319,7 +545,7 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
                 });
         }
 
-        (wanted_groups, group_members)
+        (wanted_groups, wanted_set, group_members)
     }
 
     fn emit_groups(
@@ -414,25 +640,26 @@ impl<Tables: MailboxTables> CommitOrderSnapshotCursor<Tables> {
             .window
             .as_ref()
             .map_or(0, SequenceWindow::last_sequence);
-        let (wanted_groups, mut group_members) = self.collect_page(batch_rows);
+        let (wanted_groups, wanted_set, mut group_members) = self.collect_page(batch_rows);
 
-        if !self.is_exhausted() && !wanted_groups.is_empty() {
+        if !self.is_exhausted() && !wanted_set.is_empty() {
             let table = Tables::persistent_outbox_events_table();
-            let straggler_sql = format!(
-                r#"SELECT sequence, commit_xid, recorded_at, payload::text, event_context::text
-                   FROM {table}
-                   WHERE commit_xid = ANY($1)
-                     AND sequence > $2
-                     AND payload IS NOT NULL
-                     AND ($3::timestamptz IS NULL OR recorded_at <= $3)"#
-            );
-            let straggler_rows =
-                sqlx::query_as::<_, RawCommitDbRow>(sqlx::AssertSqlSafe(straggler_sql))
-                    .bind(&wanted_groups)
-                    .bind(batch_end)
-                    .bind(self.until_recorded_at)
-                    .fetch_all(&mut *conn)
-                    .await?;
+            let partitions = match &self.partitions {
+                Some(existing) => existing.as_slice(),
+                None => {
+                    let loaded = load_partition_bounds(&mut *conn, table).await?;
+                    self.partitions.insert(loaded).as_slice()
+                }
+            };
+            let straggler_rows = fetch_commit_stragglers(
+                &mut *conn,
+                table,
+                partitions,
+                batch_end,
+                &wanted_set,
+                self.until_recorded_at,
+            )
+            .await?;
 
             for (sequence, commit_xid, recorded_at, payload_json, event_context_json) in
                 straggler_rows
@@ -646,6 +873,7 @@ impl Drop for WorkerCompletionGuard {
 async fn fetch_commit_window(
     conn: &mut sqlx::PgConnection,
     table: &str,
+    partitions: &[PartitionBounds],
     job: &CommitWindowJob,
     until_recorded_at: Option<DateTime<Utc>>,
 ) -> Result<CommitWindowPayload, ObixFault> {
@@ -671,27 +899,19 @@ async fn fetch_commit_window(
     let mut stragglers = Vec::new();
     if !job.is_final {
         let mut seen = HashSet::new();
-        let mut xids = Vec::new();
         for row in &rows {
-            if seen.insert(row.1) {
-                xids.push(row.1);
-            }
+            seen.insert(row.1);
         }
-        if !xids.is_empty() {
-            let straggler_sql = format!(
-                r#"SELECT sequence, commit_xid, recorded_at, payload::text, event_context::text
-                   FROM {table}
-                   WHERE commit_xid = ANY($1)
-                     AND sequence > $2
-                     AND payload IS NOT NULL
-                     AND ($3::timestamptz IS NULL OR recorded_at <= $3)"#
-            );
-            stragglers = sqlx::query_as::<_, RawCommitDbRow>(sqlx::AssertSqlSafe(straggler_sql))
-                .bind(&xids)
-                .bind(job.end)
-                .bind(until_recorded_at)
-                .fetch_all(&mut *conn)
-                .await?;
+        if !seen.is_empty() {
+            stragglers = fetch_commit_stragglers(
+                &mut *conn,
+                table,
+                partitions,
+                job.end,
+                &seen,
+                until_recorded_at,
+            )
+            .await?;
         }
     }
 
@@ -756,17 +976,31 @@ impl<Tables: MailboxTables> ParallelCommitOrderSnapshotCursor<Tables> {
         let table = Tables::persistent_outbox_events_table();
 
         if max_sequence > 0 {
+            let mut partitions: Option<Arc<Vec<PartitionBounds>>> = None;
             for worker_id in 0..worker_count {
                 let mut worker_tx = snapshot_id.begin_tx(pool).await?;
+                let worker_partitions = match &partitions {
+                    Some(existing) => Arc::clone(existing),
+                    None => {
+                        let loaded = Arc::new(load_partition_bounds(&mut worker_tx, table).await?);
+                        partitions = Some(Arc::clone(&loaded));
+                        loaded
+                    }
+                };
                 let (job_tx, mut job_rx) = tokio::sync::mpsc::channel::<CommitWindowJob>(1);
                 let result_tx = result_tx.clone();
                 worker_tasks.spawn(async move {
                     while let Some(job) = job_rx.recv().await {
                         let mut guard =
                             WorkerCompletionGuard::new(worker_id, job.idx, result_tx.clone());
-                        let payload =
-                            fetch_commit_window(&mut worker_tx, table, &job, until_recorded_at)
-                                .await;
+                        let payload = fetch_commit_window(
+                            &mut worker_tx,
+                            table,
+                            &worker_partitions,
+                            &job,
+                            until_recorded_at,
+                        )
+                        .await;
                         guard.disarm();
                         if result_tx
                             .send(CommitWindowResult {
@@ -1183,7 +1417,7 @@ mod tests {
             .expect("valid batch size");
         let t0: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
 
-        let (wanted1, mut members1) = cursor.collect_page(vec![
+        let (wanted1, _, mut members1) = cursor.collect_page(vec![
             (1, 100, t0, r#"{"n":1}"#.into(), None),
             (2, 200, t0, r#"{"n":2}"#.into(), None),
         ]);
@@ -1201,7 +1435,7 @@ mod tests {
         });
         cursor.emit_groups(2, wanted1, members1);
 
-        let (wanted2, members2) = cursor.collect_page(vec![
+        let (wanted2, _, members2) = cursor.collect_page(vec![
             (3, 300, t0, r#"{"n":3}"#.into(), None),
             (
                 4,
@@ -1214,7 +1448,7 @@ mod tests {
         cursor.emit_groups(4, wanted2, members2);
         assert_eq!(cursor.seen_groups.get(&100), Some(&5));
 
-        let (wanted3, members3) =
+        let (wanted3, _, members3) =
             cursor.collect_page(vec![(5, 100, t0, r#"{"n":5}"#.into(), None)]);
         cursor.emit_groups(5, wanted3, members3);
 
@@ -1247,5 +1481,81 @@ mod tests {
         assert!(SnapshotId::try_new(String::new()).is_err());
         assert!(SnapshotId::try_new("000002AE'; DROP TABLE x; --".into()).is_err());
         assert!(SnapshotId::try_new("000002AE-xyz".into()).is_err());
+    }
+
+    #[test]
+    fn commit_xid_ranges_splits_large_gaps() {
+        assert_eq!(commit_xid_ranges([]), vec![]);
+        assert_eq!(commit_xid_ranges([500, 100, 300, 100]), vec![(100, 500)]);
+        assert_eq!(
+            commit_xid_ranges([10, 5_000_000, 5_000_250, 12]),
+            vec![(10, 12), (5_000_000, 5_000_250)]
+        );
+        assert_eq!(
+            commit_xid_ranges([i64::MIN, i64::MAX]),
+            vec![(i64::MIN, i64::MIN), (i64::MAX, i64::MAX)]
+        );
+    }
+
+    #[test]
+    fn plan_straggler_probes_prunes_non_overlapping_partitions_and_handles_default() {
+        let partitions = vec![
+            PartitionBounds {
+                min_seq: 1,
+                max_seq: 1_999_999,
+                min_xid: 1_000,
+                max_xid: 2_000,
+                is_default: false,
+            },
+            PartitionBounds {
+                min_seq: 2_000_000,
+                max_seq: 3_999_999,
+                min_xid: 1_950,
+                max_xid: 3_000,
+                is_default: false,
+            },
+            PartitionBounds {
+                min_seq: 10_000_000,
+                max_seq: 10_000_010,
+                min_xid: 10,
+                max_xid: 10,
+                is_default: true,
+            },
+        ];
+
+        assert_eq!(
+            plan_straggler_probes(&partitions, 250_000, [1_000, 1_200]),
+            vec![StragglerProbe {
+                min_xid: 1_000,
+                max_xid: 1_200,
+                min_seq_inclusive: 250_001,
+                max_seq_inclusive: Some(1_999_999),
+            }]
+        );
+        assert_eq!(
+            plan_straggler_probes(&partitions, 1_999_999, [10, 1_960, 2_000]),
+            vec![
+                StragglerProbe {
+                    min_xid: 1_950,
+                    max_xid: 2_000,
+                    min_seq_inclusive: 2_000_000,
+                    max_seq_inclusive: Some(3_999_999),
+                },
+                StragglerProbe {
+                    min_xid: 10,
+                    max_xid: 10,
+                    min_seq_inclusive: 2_000_000,
+                    max_seq_inclusive: None,
+                },
+            ]
+        );
+        assert_eq!(
+            plan_straggler_probes(&partitions, 1_999_999, [1_000, 1_500]),
+            vec![]
+        );
+        assert_eq!(
+            plan_straggler_probes(&partitions, i64::MAX, [1_000, 1_500]),
+            vec![]
+        );
     }
 }
